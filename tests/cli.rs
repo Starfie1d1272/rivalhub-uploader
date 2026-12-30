@@ -4,8 +4,11 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 struct Temp(PathBuf);
 
@@ -15,7 +18,8 @@ impl Temp {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rhu-{}-{tag}", std::process::id()));
+        let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rhu-{}-{tag}-{id}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
