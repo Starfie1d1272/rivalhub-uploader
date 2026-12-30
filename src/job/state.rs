@@ -1,0 +1,886 @@
+//! Crash-resumable local receipts for the isolated submission gate.
+use super::{JobBinding, JobError, JobStore, PreparedJob, is_link, read_private, sync_directory};
+use crate::{
+    auth::{
+        self, ArchiveReceipt, ArchiveUpload, AuthError, AuthorizedTransport, EvidenceReceipt,
+        EvidenceStatus, MutationError, RejectionCode, Site, UnconfirmedReason,
+    },
+    evidence::{Target, valid_digest, valid_guid},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const STATE_SCHEMA: &str = "rivalhub-uploader-job-state/1";
+const MAX_STATE_BYTES: u64 = 32 * 1024;
+const MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateError {
+    Job(JobError),
+    Auth(AuthError),
+    Busy,
+    Integrity,
+    Storage,
+    UseSubmit,
+    UseResume,
+}
+impl From<JobError> for StateError {
+    fn from(e: JobError) -> Self {
+        Self::Job(e)
+    }
+}
+impl From<AuthError> for StateError {
+    fn from(e: AuthError) -> Self {
+        Self::Auth(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Submit,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureCode {
+    InvalidRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    UpdateRequired,
+    ContentConflict,
+    ValidationFailed,
+    RateLimited,
+    Rejected,
+    Timeout,
+    Connection,
+    Redirect,
+    Server,
+    InvalidReceipt,
+    CurrentTargetChanged,
+    CurrentImportUnknown,
+    ArchiveTooLarge,
+    ArchiveStatusUnknown,
+    AttemptLimit,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Failure {
+    pub code: FailureCode,
+    pub http_status: Option<u16>,
+    pub retry_not_before_unix: Option<u64>,
+}
+impl Failure {
+    fn local(code: FailureCode) -> Self {
+        Self {
+            code,
+            http_status: None,
+            retry_not_before_unix: None,
+        }
+    }
+    fn from_mutation(error: MutationError) -> Self {
+        match error {
+            MutationError::InvalidRequest => Self::local(FailureCode::InvalidRequest),
+            MutationError::Rejected {
+                http_status,
+                code,
+                retry_after_seconds,
+            } => {
+                let code = match code {
+                    RejectionCode::ClientUpdateRequired => FailureCode::UpdateRequired,
+                    RejectionCode::ContentConflict => FailureCode::ContentConflict,
+                    RejectionCode::ValidationFailed => FailureCode::ValidationFailed,
+                    RejectionCode::Unauthorized => FailureCode::Unauthorized,
+                    RejectionCode::Forbidden => FailureCode::Forbidden,
+                    RejectionCode::NotFound => FailureCode::NotFound,
+                    RejectionCode::RateLimited => FailureCode::RateLimited,
+                    RejectionCode::Other => FailureCode::Rejected,
+                };
+                Self {
+                    code,
+                    http_status: Some(http_status),
+                    retry_not_before_unix: retry_after_seconds
+                        .map(|secs| now().saturating_add(u64::from(secs))),
+                }
+            }
+            MutationError::Unconfirmed {
+                reason,
+                http_status,
+            } => {
+                let code = match reason {
+                    UnconfirmedReason::Timeout => FailureCode::Timeout,
+                    UnconfirmedReason::Connection => FailureCode::Connection,
+                    UnconfirmedReason::Redirect => FailureCode::Redirect,
+                    UnconfirmedReason::Server => FailureCode::Server,
+                    UnconfirmedReason::InvalidReceipt => FailureCode::InvalidReceipt,
+                };
+                Self {
+                    code,
+                    http_status,
+                    retry_not_before_unix: None,
+                }
+            }
+        }
+    }
+    fn waits(&self) -> bool {
+        self.retry_not_before_unix
+            .is_some_and(|deadline| now() < deadline)
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CurrentEvidence {
+    Unconfirmed,
+    Synced,
+    NeedsAttention,
+    Changed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredEvidence {
+    pub status: EvidenceStatus,
+    pub import_id: String,
+    pub match_map_id: String,
+    pub demo_sha256: String,
+    pub issue_codes: Vec<String>,
+    pub omitted_issue_count: usize,
+}
+impl StoredEvidence {
+    fn record(receipt: EvidenceReceipt) -> Self {
+        let omitted_issue_count = receipt.issue_codes.len().saturating_sub(64);
+        Self {
+            status: receipt.status,
+            import_id: receipt.import_id,
+            match_map_id: receipt.match_map_id,
+            demo_sha256: receipt.demo_sha256,
+            issue_codes: receipt.issue_codes.into_iter().take(64).collect(),
+            omitted_issue_count,
+        }
+    }
+    fn valid_for(&self, job: &PreparedJob) -> bool {
+        valid_guid(&self.import_id)
+            && self.match_map_id == job.manifest.match_map_id
+            && self.demo_sha256 == job.manifest.demo_sha256
+            && self.issue_codes.len() <= 64
+            && self.issue_codes.iter().all(|s| {
+                !s.is_empty()
+                    && s.len() <= 96
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "phase",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum EvidenceProgress {
+    Prepared,
+    AwaitingReceipt {
+        attempts: u8,
+        last_failure: Option<Failure>,
+    },
+    Received {
+        receipt: StoredEvidence,
+        current: CurrentEvidence,
+    },
+    Review {
+        failure: Failure,
+    },
+    Rejected {
+        failure: Failure,
+    },
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "phase",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ArchiveProgress {
+    NotStarted,
+    AwaitingReceipt {
+        attempts: u8,
+        last_failure: Option<Failure>,
+    },
+    Verified {
+        receipt: ArchiveReceipt,
+    },
+    PresentUnknown,
+    Blocked {
+        failure: Failure,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobState {
+    pub schema: String,
+    pub job_id: String,
+    pub evidence: EvidenceProgress,
+    pub archive: ArchiveProgress,
+}
+impl JobState {
+    fn new(job: &PreparedJob) -> Self {
+        Self {
+            schema: STATE_SCHEMA.into(),
+            job_id: job.id.clone(),
+            evidence: EvidenceProgress::Prepared,
+            archive: ArchiveProgress::NotStarted,
+        }
+    }
+    fn valid_for(&self, job: &PreparedJob) -> bool {
+        if self.schema != STATE_SCHEMA || self.job_id != job.id {
+            return false;
+        }
+        let known = match &self.evidence {
+            EvidenceProgress::Received { receipt, .. } if receipt.valid_for(job) => Some(receipt),
+            EvidenceProgress::Received { .. } => return false,
+            EvidenceProgress::AwaitingReceipt { attempts, .. }
+                if !(1..=MAX_ATTEMPTS).contains(attempts) =>
+            {
+                return false;
+            }
+            _ => None,
+        };
+        match &self.archive {
+            ArchiveProgress::NotStarted => true,
+            ArchiveProgress::AwaitingReceipt { attempts, .. } => {
+                known.is_some() && (1..=MAX_ATTEMPTS).contains(attempts)
+            }
+            ArchiveProgress::Verified { receipt } => {
+                known.is_some_and(|e| e.import_id == receipt.import_id)
+                    && receipt.archive_sha256 == job.manifest.archive_sha256
+                    && receipt.byte_size == job.manifest.archive_bytes
+            }
+            _ => known.is_some(),
+        }
+    }
+    pub fn next_action(&self) -> &'static str {
+        match &self.evidence {
+            EvidenceProgress::Prepared => "submit",
+            EvidenceProgress::AwaitingReceipt { last_failure, .. }
+                if last_failure.as_ref().is_some_and(Failure::waits) =>
+            {
+                "wait"
+            }
+            EvidenceProgress::AwaitingReceipt {
+                last_failure: Some(f),
+                ..
+            } if matches!(
+                f.code,
+                FailureCode::CurrentImportUnknown
+                    | FailureCode::CurrentTargetChanged
+                    | FailureCode::AttemptLimit
+            ) =>
+            {
+                "review"
+            }
+            EvidenceProgress::AwaitingReceipt { .. } => "resume",
+            EvidenceProgress::Review { .. } => "review",
+            EvidenceProgress::Rejected { failure } => failure_action(failure),
+            EvidenceProgress::Received {
+                current: CurrentEvidence::Unconfirmed,
+                ..
+            } => "resume",
+            EvidenceProgress::Received {
+                current: CurrentEvidence::Changed,
+                ..
+            } => "review",
+            EvidenceProgress::Received { current, .. } => match &self.archive {
+                ArchiveProgress::NotStarted => "resume",
+                ArchiveProgress::AwaitingReceipt { last_failure, .. }
+                    if last_failure.as_ref().is_some_and(Failure::waits) =>
+                {
+                    "wait"
+                }
+                ArchiveProgress::AwaitingReceipt { .. } => "resume",
+                ArchiveProgress::Verified { .. } if *current == CurrentEvidence::Synced => {
+                    "complete"
+                }
+                ArchiveProgress::Verified { .. } => "review",
+                ArchiveProgress::PresentUnknown => "archive_review",
+                ArchiveProgress::Blocked { failure } => failure_action(failure),
+            },
+        }
+    }
+}
+fn failure_action(f: &Failure) -> &'static str {
+    match f.code {
+        FailureCode::Unauthorized | FailureCode::Forbidden => "pair",
+        FailureCode::UpdateRequired => "upgrade",
+        _ => "review",
+    }
+}
+
+struct LockedJob {
+    job: PreparedJob,
+    state: JobState,
+    directory: PathBuf,
+    _lock: File,
+}
+impl LockedJob {
+    fn finish(mut self) -> (PreparedJob, JobState) {
+        self.job.validated_archive = None;
+        (self.job, self.state)
+    }
+    fn save(&self) -> Result<(), StateError> {
+        if !self.state.valid_for(&self.job) {
+            return Err(StateError::Integrity);
+        }
+        let bytes = serde_json::to_vec(&self.state).map_err(|_| StateError::Integrity)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(StateError::Integrity);
+        }
+        let mut temp = tempfile::Builder::new()
+            .prefix(".state-")
+            .tempfile_in(&self.directory)
+            .map_err(|_| StateError::Storage)?;
+        temp.write_all(&bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| StateError::Storage)?;
+        temp.persist(self.directory.join("state.json"))
+            .map_err(|_| StateError::Storage)?;
+        sync_directory(&self.directory)?;
+        Ok(())
+    }
+}
+fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
+    let path = directory.join("state.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JobState::new(job)),
+        Err(_) => return Err(StateError::Storage),
+        Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
+        _ => {}
+    }
+    let bytes = read_private(&path, MAX_STATE_BYTES)?;
+    let state: JobState = serde_json::from_slice(&bytes).map_err(|_| StateError::Integrity)?;
+    if !state.valid_for(job)
+        || serde_json::to_vec(&state).map_err(|_| StateError::Integrity)? != bytes
+    {
+        return Err(StateError::Integrity);
+    }
+    Ok(state)
+}
+
+impl JobStore {
+    /// Offline status never creates a lock file or publishes a state.
+    pub fn status(&self, id: &str) -> Result<(PreparedJob, JobState), StateError> {
+        let job = self.resume(id)?;
+        let dir = job.archive.parent().ok_or(StateError::Integrity)?;
+        let state = read_state(&job, dir)?;
+        Ok((job, state))
+    }
+    fn lock_for_state(&self, id: &str, binding: &JobBinding) -> Result<LockedJob, StateError> {
+        let job = self.resume_for_mutation(id, binding)?;
+        let directory = job
+            .archive
+            .parent()
+            .ok_or(StateError::Integrity)?
+            .to_path_buf();
+        let path = directory.join("state.lock");
+        match fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
+            _ => {}
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|_| StateError::Storage)?;
+        lock.try_lock().map_err(|_| StateError::Busy)?;
+        let state = read_state(&job, &directory)?;
+        Ok(LockedJob {
+            job,
+            state,
+            directory,
+            _lock: lock,
+        })
+    }
+    /// Loopback-only, single attempt per explicit invocation. No implicit
+    /// retry or production credential is accessed by the offline commands.
+    pub fn execute_isolated(
+        &self,
+        id: &str,
+        site: Site,
+        action: Action,
+    ) -> Result<(PreparedJob, JobState), StateError> {
+        let client = AuthorizedTransport::isolated(site.clone())?;
+        let binding = JobBinding {
+            site_origin: client.binding().origin.clone(),
+            pairing_id: client.binding().pairing_id.clone(),
+        };
+        let mut locked = self.lock_for_state(id, &binding)?;
+        match (&locked.state.evidence, action) {
+            (EvidenceProgress::Prepared, Action::Resume) => return Err(StateError::UseSubmit),
+            (
+                EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. },
+                Action::Submit,
+            ) => return Err(StateError::UseResume),
+            _ => {}
+        }
+        if matches!(
+            &locked.state.evidence,
+            EvidenceProgress::Review { .. } | EvidenceProgress::Rejected { .. }
+        ) {
+            return Ok(locked.finish());
+        }
+        let mut observed = observe(&locked.job, &client.targets()?)?;
+        if !matches!(&locked.state.evidence, EvidenceProgress::Received { .. }) {
+            if let EvidenceProgress::AwaitingReceipt {
+                last_failure: Some(f),
+                ..
+            } = &locked.state.evidence
+                && f.waits()
+            {
+                return Ok(locked.finish());
+            }
+            let attempts = match &locked.state.evidence {
+                EvidenceProgress::Prepared => 0,
+                EvidenceProgress::AwaitingReceipt { attempts, .. } => *attempts,
+                _ => unreachable!(),
+            };
+            let safe_to_post = can_post(&observed);
+            if !safe_to_post || attempts >= MAX_ATTEMPTS {
+                let code = if attempts >= MAX_ATTEMPTS {
+                    FailureCode::AttemptLimit
+                } else if matches!(&observed, Observation::Current(_)) {
+                    FailureCode::CurrentImportUnknown
+                } else {
+                    FailureCode::CurrentTargetChanged
+                };
+                // Preserve that an earlier request may have committed.
+                if attempts > 0 {
+                    locked.state.evidence = EvidenceProgress::AwaitingReceipt {
+                        attempts,
+                        last_failure: Some(Failure::local(code)),
+                    };
+                } else {
+                    locked.state.evidence = EvidenceProgress::Review {
+                        failure: Failure::local(code),
+                    };
+                }
+                locked.save()?;
+                return Ok(locked.finish());
+            }
+            // If a conflict has ever been observed during uncertain recovery,
+            // do not infer safety merely because the current receipt disappeared.
+            if let EvidenceProgress::AwaitingReceipt {
+                last_failure: Some(f),
+                ..
+            } = &locked.state.evidence
+                && matches!(
+                    f.code,
+                    FailureCode::CurrentImportUnknown
+                        | FailureCode::CurrentTargetChanged
+                        | FailureCode::AttemptLimit
+                )
+            {
+                return Ok(locked.finish());
+            }
+            check_binding(&site, &binding)?;
+            let attempts = attempts + 1;
+            locked.state.evidence = EvidenceProgress::AwaitingReceipt {
+                attempts,
+                last_failure: None,
+            };
+            locked.save()?;
+            match client.post_evidence(&locked.job.request) {
+                Ok(receipt) => {
+                    let record = StoredEvidence::record(receipt);
+                    if !record.valid_for(&locked.job) {
+                        return Err(StateError::Integrity);
+                    }
+                    locked.state.evidence = EvidenceProgress::Received {
+                        receipt: record,
+                        current: CurrentEvidence::Unconfirmed,
+                    };
+                    locked.save()?;
+                    observed = observe(&locked.job, &client.targets()?)?;
+                }
+                Err(error) => {
+                    let uncertain = matches!(
+                        error,
+                        MutationError::Unconfirmed { .. }
+                            | MutationError::Rejected {
+                                code: RejectionCode::RateLimited,
+                                ..
+                            }
+                    );
+                    let failure = Failure::from_mutation(error);
+                    locked.state.evidence = if uncertain {
+                        EvidenceProgress::AwaitingReceipt {
+                            attempts,
+                            last_failure: Some(failure),
+                        }
+                    } else {
+                        EvidenceProgress::Rejected { failure }
+                    };
+                    locked.save()?;
+                    return Ok(locked.finish());
+                }
+            }
+        }
+        let EvidenceProgress::Received { receipt, current } = &mut locked.state.evidence else {
+            unreachable!()
+        };
+        let import_id = receipt.import_id.clone();
+        let receipt_current = reconcile(&locked.job, &import_id, &observed);
+        if *current != receipt_current {
+            *current = receipt_current;
+            locked.save()?;
+        }
+        if !matches!(
+            receipt_current,
+            CurrentEvidence::Synced | CurrentEvidence::NeedsAttention
+        ) {
+            return Ok(locked.finish());
+        }
+        let Observation::Current(map) = observed else {
+            unreachable!()
+        };
+        let attempts = match &locked.state.archive {
+            ArchiveProgress::NotStarted => 0,
+            ArchiveProgress::AwaitingReceipt {
+                attempts,
+                last_failure,
+            } => {
+                if last_failure.as_ref().is_some_and(Failure::waits) {
+                    return Ok(locked.finish());
+                }
+                *attempts
+            }
+            _ => return Ok(locked.finish()),
+        };
+        if attempts == 0 && map.has_archive != Some(false) {
+            locked.state.archive = if map.has_archive == Some(true) {
+                ArchiveProgress::PresentUnknown
+            } else {
+                ArchiveProgress::Blocked {
+                    failure: Failure::local(FailureCode::ArchiveStatusUnknown),
+                }
+            };
+            locked.save()?;
+            return Ok(locked.finish());
+        }
+        if attempts >= MAX_ATTEMPTS {
+            locked.state.archive = ArchiveProgress::Blocked {
+                failure: Failure::local(FailureCode::AttemptLimit),
+            };
+            locked.save()?;
+            return Ok(locked.finish());
+        }
+        let Some(bytes) = locked.job.validated_archive.as_deref() else {
+            locked.state.archive = ArchiveProgress::Blocked {
+                failure: Failure::local(FailureCode::ArchiveTooLarge),
+            };
+            locked.save()?;
+            return Ok(locked.finish());
+        };
+        check_binding(&site, &binding)?;
+        let attempts = attempts + 1;
+        locked.state.archive = ArchiveProgress::AwaitingReceipt {
+            attempts,
+            last_failure: None,
+        };
+        locked.save()?;
+        match client.put_archive(&ArchiveUpload {
+            import_id: &import_id,
+            demo_sha256: &locked.job.manifest.demo_sha256,
+            archive_sha256: &locked.job.manifest.archive_sha256,
+            schema_version: &locked.job.manifest.source_schema_version,
+            exporter_version: &locked.job.manifest.archive_exporter_header,
+            bytes,
+        }) {
+            Ok(receipt) => locked.state.archive = ArchiveProgress::Verified { receipt },
+            Err(error) => {
+                let uncertain = matches!(
+                    error,
+                    MutationError::Unconfirmed { .. }
+                        | MutationError::Rejected {
+                            code: RejectionCode::RateLimited,
+                            ..
+                        }
+                );
+                let failure = Failure::from_mutation(error);
+                locked.state.archive = if uncertain {
+                    ArchiveProgress::AwaitingReceipt {
+                        attempts,
+                        last_failure: Some(failure),
+                    }
+                } else {
+                    ArchiveProgress::Blocked { failure }
+                };
+            }
+        }
+        locked.save()?;
+        // Do not retain the ZIP after all possible requests in this invocation.
+        Ok(locked.finish())
+    }
+}
+
+fn check_binding(site: &Site, binding: &JobBinding) -> Result<(), StateError> {
+    let current = auth::binding(site)?;
+    if current.origin != binding.site_origin || current.pairing_id != binding.pairing_id {
+        return Err(StateError::Job(JobError::InvalidBinding));
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentMap {
+    id: String,
+    map_name: String,
+    evidence_revision: String,
+    target: Target,
+    completed_at: Option<String>,
+    score_a: Option<u32>,
+    score_b: Option<u32>,
+    import_id: Option<String>,
+    demo_sha256: Option<String>,
+    demo_status: String,
+    has_archive: Option<bool>,
+}
+enum Observation {
+    Current(CurrentMap),
+    Missing,
+    Changed,
+}
+fn observe(job: &PreparedJob, value: &Value) -> Result<Observation, StateError> {
+    let frozen: Value =
+        serde_json::from_slice(job.request_body()).map_err(|_| StateError::Integrity)?;
+    let target: Target =
+        serde_json::from_value(frozen.get("target").cloned().ok_or(StateError::Integrity)?)
+            .map_err(|_| StateError::Integrity)?;
+    let mut matches = Vec::new();
+    let events = value
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or(StateError::Integrity)?;
+    for event in events {
+        let series = event
+            .get("series")
+            .and_then(Value::as_array)
+            .ok_or(StateError::Integrity)?;
+        for series in series {
+            let maps = series
+                .get("maps")
+                .and_then(Value::as_array)
+                .ok_or(StateError::Integrity)?;
+            for map in maps {
+                if map.get("id").and_then(Value::as_str) == Some(job.manifest.match_map_id.as_str())
+                {
+                    matches.push(map);
+                }
+            }
+        }
+    }
+    let row = match matches.as_slice() {
+        [] => return Ok(Observation::Missing),
+        [row] => *row,
+        _ => return Ok(Observation::Changed),
+    };
+    let row: CurrentMap = serde_json::from_value(row.clone()).map_err(|_| StateError::Integrity)?;
+    if row.id != target.match_map_id
+        || row.target != target
+        || row.evidence_revision != job.manifest.evidence_revision
+        || row.map_name != target.expected_map_name
+        || row.completed_at.as_deref().is_none_or(str::is_empty)
+        || row.score_a.is_none()
+        || row.score_b.is_none()
+        || row.import_id.as_deref().is_some_and(|s| !valid_guid(s))
+        || row.demo_sha256.as_deref().is_some_and(|s| !valid_digest(s))
+        || row.import_id.is_some() != row.demo_sha256.is_some()
+    {
+        return Ok(Observation::Changed);
+    }
+    Ok(Observation::Current(row))
+}
+
+fn can_post(observed: &Observation) -> bool {
+    matches!(observed,Observation::Current(m)
+        if m.import_id.is_none() && m.demo_sha256.is_none() && m.demo_status=="finished_pending_demo")
+}
+
+fn reconcile(job: &PreparedJob, import_id: &str, observed: &Observation) -> CurrentEvidence {
+    match observed {
+        Observation::Current(m)
+            if m.import_id.as_deref() == Some(import_id)
+                && m.demo_sha256.as_deref() == Some(job.manifest.demo_sha256.as_str()) =>
+        {
+            match m.demo_status.as_str() {
+                "synced" => CurrentEvidence::Synced,
+                "needs_attention" => CurrentEvidence::NeedsAttention,
+                _ => CurrentEvidence::Unconfirmed,
+            }
+        }
+        Observation::Current(m) if m.import_id.is_none() => CurrentEvidence::Unconfirmed,
+        Observation::Missing => CurrentEvidence::Unconfirmed,
+        _ => CurrentEvidence::Changed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::tests::{binding, catalog_for, test_root};
+
+    #[test]
+    #[ignore = "uses the pinned public real-map fixture"]
+    fn durable_state_reopens_pending_and_validates_receipt_lineage() {
+        let root = test_root();
+        let store = JobStore::open(root.path()).unwrap();
+        let path = PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+        let map = store.prepare_zip(&path).unwrap();
+        let (catalog, target) = catalog_for(&map);
+        let binding = binding();
+        let job = store
+            .freeze(
+                map,
+                binding.clone(),
+                &catalog,
+                crate::evidence::Selection {
+                    match_map_id: &target.match_map_id,
+                    revision: &target.evidence_revision,
+                },
+            )
+            .unwrap();
+        let id = job.id.clone();
+        let (_, initial) = store.status(&id).unwrap();
+        assert_eq!(initial.next_action(), "submit");
+        assert_eq!(
+            fs::read_dir(job.archive.parent().unwrap()).unwrap().count(),
+            3
+        );
+
+        let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        assert!(matches!(
+            store.lock_for_state(&id, &binding),
+            Err(StateError::Busy)
+        ));
+        assert_eq!(
+            super::super::hash(locked.job.validated_archive.as_ref().unwrap()),
+            job.manifest.archive_sha256
+        );
+        locked.state.evidence = EvidenceProgress::AwaitingReceipt {
+            attempts: 1,
+            last_failure: None,
+        };
+        locked.save().unwrap();
+        drop(locked);
+
+        let (read, pending) = store.status(&id).unwrap();
+        assert!(read.validated_archive.is_none());
+        assert!(matches!(
+            pending.evidence,
+            EvidenceProgress::AwaitingReceipt { attempts: 1, .. }
+        ));
+        let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        let map = serde_json::json!({
+            "id":target.match_map_id, "mapName":target.expected_map_name,
+            "evidenceRevision":target.evidence_revision,"target":target,
+            "completedAt":"2026-06-20T13:00:00Z","scoreA":10,"scoreB":13,
+            "importId":null,"demoSha256":null,"demoStatus":"finished_pending_demo","hasArchive":false
+        });
+        let mut directory = serde_json::json!({"events":[{"series":[{"maps":[map]}]}]});
+        assert!(can_post(&observe(&locked.job, &directory).unwrap()));
+        let row = &mut directory["events"][0]["series"][0]["maps"][0];
+        let import = "12345678-1234-4123-8123-123456789abc";
+        row["importId"] = serde_json::json!(import);
+        row["demoSha256"] = serde_json::json!(locked.job.manifest.demo_sha256);
+        row["demoStatus"] = serde_json::json!("synced");
+        // Same hash and current import do not prove an unknown request.
+        assert!(!can_post(&observe(&locked.job, &directory).unwrap()));
+        assert!(matches!(
+            locked.state.evidence,
+            EvidenceProgress::AwaitingReceipt { .. }
+        ));
+        // A validated response binds this exact job to the current import.
+        let receipt = StoredEvidence::record(EvidenceReceipt {
+            status: EvidenceStatus::Synced,
+            import_id: import.into(),
+            match_map_id: locked.job.manifest.match_map_id.clone(),
+            demo_sha256: locked.job.manifest.demo_sha256.clone(),
+            issue_codes: vec![],
+        });
+        let current = reconcile(
+            &locked.job,
+            import,
+            &observe(&locked.job, &directory).unwrap(),
+        );
+        assert_eq!(current, CurrentEvidence::Synced);
+        locked.state.evidence = EvidenceProgress::Received { receipt, current };
+        locked.save().unwrap();
+        directory["events"][0]["series"][0]["maps"][0]["evidenceRevision"] =
+            serde_json::json!("changed");
+        assert_eq!(
+            reconcile(
+                &locked.job,
+                import,
+                &observe(&locked.job, &directory).unwrap()
+            ),
+            CurrentEvidence::Changed
+        );
+        locked.state.archive = ArchiveProgress::AwaitingReceipt {
+            attempts: 1,
+            last_failure: None,
+        };
+        locked.save().unwrap();
+        drop(locked);
+
+        let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        assert!(matches!(
+            locked.state.evidence,
+            EvidenceProgress::Received { .. }
+        ));
+        assert!(matches!(
+            locked.state.archive,
+            ArchiveProgress::AwaitingReceipt { attempts: 1, .. }
+        ));
+        let mut receipt = ArchiveReceipt {
+            status: crate::auth::ArchiveStatus::AlreadyStored,
+            import_id: import.into(),
+            archive_sha256: "0".repeat(64),
+            byte_size: locked.job.manifest.archive_bytes,
+        };
+        locked.state.archive = ArchiveProgress::Verified {
+            receipt: receipt.clone(),
+        };
+        assert!(matches!(locked.save(), Err(StateError::Integrity)));
+        receipt.archive_sha256 = locked.job.manifest.archive_sha256.clone();
+        locked.state.archive = ArchiveProgress::Verified { receipt };
+        locked.save().unwrap();
+        drop(locked);
+        let (again, state) = store.status(&id).unwrap();
+        assert_eq!(state.next_action(), "complete");
+        assert_eq!(again.request_body(), job.request_body());
+        let path = again.archive.parent().unwrap().join("state.json");
+        let mut body = fs::read(&path).unwrap();
+        body.push(b' ');
+        fs::write(path, body).unwrap();
+        assert!(matches!(store.status(&id), Err(StateError::Integrity)));
+    }
+}
