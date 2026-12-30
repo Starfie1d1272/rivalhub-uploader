@@ -699,7 +699,7 @@ pub(crate) mod tests {
     }
     pub(super) fn binding() -> JobBinding {
         JobBinding {
-            site_origin: "https://example.invalid".into(),
+            site_origin: "http://127.0.0.1:9".into(),
             pairing_id: "11111111-1111-4111-8111-111111111111".into(),
         }
     }

@@ -242,6 +242,7 @@ fn old_response_still_reads_directory_without_claiming_an_active_pairing_id() {
 fn forbidden_redirect_and_invalid_approval_link_never_cross_the_origin() {
     assert!(Site::parse("http://rivalhub.example").is_err());
     assert!(Site::parse("https://username:secret@rivalhub.example").is_err());
+    #[cfg(not(feature = "private-candidate"))]
     assert_eq!(
         Site::parse("HTTPS://RivalHub.Example:443")
             .unwrap()

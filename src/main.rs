@@ -228,6 +228,9 @@ fn auth_problem(command: &'static str, error: AuthError) -> ExitCode {
 
 fn auth_outcome(command: &'static str, error: AuthError) -> Outcome {
     let next_action = match error {
+        AuthError::InvalidSite if cfg!(feature = "private-candidate") => {
+            "Use an isolated origin on 127.0.0.1 or [::1]."
+        }
         AuthError::InvalidSite => "Use an HTTPS site origin or a loopback development server.",
         AuthError::MutationRequiresLoopback => {
             "Use the isolated loopback site; production submission is not enabled."

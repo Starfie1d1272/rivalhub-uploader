@@ -539,12 +539,15 @@ fn rejected_and_unconfirmed_responses_never_create_or_guess_receipts() {
 
 #[test]
 fn candidate_mutations_open_no_connection_for_remote_or_unbound_identity() {
-    let remote = Site::parse("https://example.org").unwrap();
     let vault = TestVault::default();
-    assert!(matches!(
-        AuthorizedTransport::isolated_with(remote, &vault),
-        Err(AuthError::MutationRequiresLoopback)
-    ));
+    #[cfg(not(feature = "private-candidate"))]
+    {
+        let remote = Site::parse("https://example.org").unwrap();
+        assert!(matches!(
+            AuthorizedTransport::isolated_with(remote, &vault),
+            Err(AuthError::MutationRequiresLoopback)
+        ));
+    }
     let local = Site::parse("http://127.0.0.1:1").unwrap();
     vault.write(&local, Item::Active, BEARER).unwrap();
     assert!(matches!(
