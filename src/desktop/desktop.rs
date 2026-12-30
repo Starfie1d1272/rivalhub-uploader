@@ -189,6 +189,8 @@ pub(crate) fn run() -> Result<(), ()> {
                         busy = *batch_busy;
                         if active.is_none() {
                             preview.clear();
+                        } else {
+                            recovery.clear();
                         }
                     }
                     View::Jobs { rows } => jobs = rows.iter().map(|row| row.0.clone()).collect(),
@@ -320,13 +322,16 @@ pub(crate) fn run() -> Result<(), ()> {
                             "正在核对本地作业。",
                         )
                     }
-                    Command::RetryBatch { id, generation } => (
-                        Request::RetryBatch {
-                            row: id,
-                            generation,
-                        },
-                        "正在重新核对文件。",
-                    ),
+                    Command::RetryBatch { id, generation } => {
+                        recovery.clear();
+                        (
+                            Request::RetryBatch {
+                                row: id,
+                                generation,
+                            },
+                            "正在重新核对文件。",
+                        )
+                    }
                     Command::Cancel => {
                         preview.clear();
                         send_json("clearPreview", serde_json::Value::Null);
