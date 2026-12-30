@@ -290,6 +290,30 @@ fn plan_a_real_public_map_against_an_offline_directory() {
         assert_eq!(reopened["requestDigest"], result["requestDigest"]);
         assert_eq!(reopened["archiveSha256"], result["archiveSha256"]);
     }
+    let blocked = cli(
+        &[
+            OsStr::new("submit"),
+            OsStr::new(id),
+            OsStr::new("--job-root"),
+            jobs.path().as_os_str(),
+            OsStr::new("--site"),
+            OsStr::new("https://example.invalid"),
+            OsStr::new("--isolated"),
+        ],
+        2,
+    );
+    assert_eq!(blocked["code"], "MUTATION_REQUIRES_ISOLATED_SITE");
+    let offline = cli(
+        &[
+            OsStr::new("status"),
+            OsStr::new(id),
+            OsStr::new("--job-root"),
+            jobs.path().as_os_str(),
+        ],
+        0,
+    );
+    assert_eq!(offline["nextAction"], "submit");
+    assert_eq!(offline["evidence"]["phase"], "prepared");
     let job_path = jobs.path().join(id);
     let request: Value =
         serde_json::from_slice(&fs::read(job_path.join("request.json")).unwrap()).unwrap();
