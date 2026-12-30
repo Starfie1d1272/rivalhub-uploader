@@ -9,8 +9,8 @@ use `client.targets()` for the directory read with that same credential.
 
 - `post_evidence` sends the exact prepared JSON body and its matching
   `dak:<map-id>:<digest>` header, with the actual executable version in
-  `X-Uploader-Version`. It accepts a receipt only when MatchMap, Demo hash and
-  import ID all match the frozen request. Site status is `synced` or
+  `X-Uploader-Version`. It accepts a receipt only when MatchMap and Demo hash match the frozen request
+  and the returned import ID is a valid GUID. Site status is `synced` or
   `needs_attention`; raw remote diagnostic messages are not propagated.
 - `put_archive` sends the exact ZIP and the complete verified export headers,
   including the name/version as `X-Exporter-Version`. The caller must

@@ -91,7 +91,24 @@ pub fn analyze_dem(
     exporter: &Path,
     request: Request,
 ) -> Result<AnalysisSession, ExportError> {
-    analyze_dem_with_timeout(demo, exporter, request, TIMEOUT)
+    analyze_dem_with_timeout(demo, exporter, request, TIMEOUT).map(|prepared| prepared.session)
+}
+
+pub(crate) struct PreparedExport {
+    pub(crate) directory: tempfile::TempDir,
+    pub(crate) session: AnalysisSession,
+}
+
+pub(crate) fn prepare_dem_in(
+    demo: &Path,
+    exporter: &Path,
+    root: &Path,
+) -> Result<PreparedExport, ExportError> {
+    let directory = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempdir_in(root)
+        .map_err(|_| ExportError::TemporaryUnavailable)?;
+    export_into(demo, exporter, Request::Full, TIMEOUT, directory)
 }
 
 fn analyze_dem_with_timeout(
@@ -99,16 +116,26 @@ fn analyze_dem_with_timeout(
     exporter: &Path,
     request: Request,
     timeout: Duration,
-) -> Result<AnalysisSession, ExportError> {
+) -> Result<PreparedExport, ExportError> {
+    let directory = tempfile::Builder::new()
+        .prefix("rivalhub-uploader-")
+        .tempdir()
+        .map_err(|_| ExportError::TemporaryUnavailable)?;
+    export_into(demo, exporter, request, timeout, directory)
+}
+
+fn export_into(
+    demo: &Path,
+    exporter: &Path,
+    request: Request,
+    timeout: Duration,
+    dir: tempfile::TempDir,
+) -> Result<PreparedExport, ExportError> {
     let demo = demo
         .canonicalize()
         .map_err(|_| ExportError::InputUnavailable)?;
     check_file(&demo, MAX_DEM_BYTES)?;
     let binary = trusted_bytes(exporter)?;
-    let dir = tempfile::Builder::new()
-        .prefix("rivalhub-uploader-")
-        .tempdir()
-        .map_err(|_| ExportError::TemporaryUnavailable)?;
     let executable = dir
         .path()
         .join(if cfg!(windows) { "cs2df.exe" } else { "cs2df" });
@@ -125,7 +152,7 @@ fn analyze_dem_with_timeout(
             .map_err(|_| ExportError::TemporaryUnavailable)?;
     }
     let zip = dir.path().join("map.zip");
-    let mut cmd = Command::new(executable);
+    let mut cmd = Command::new(&executable);
     cmd.arg("export")
         .arg(&demo)
         .arg("-o")
@@ -147,6 +174,7 @@ fn analyze_dem_with_timeout(
     }
     let child = cmd.spawn().map_err(|_| ExportError::LaunchFailed)?;
     wait_for_output(child, &zip, timeout)?;
+    fs::remove_file(&executable).map_err(|_| ExportError::TemporaryUnavailable)?;
     let session = analyze(&zip, request).map_err(|_| ExportError::OutputInvalid)?;
 
     // Compare the original file's current SHA-256 to the identity in the
@@ -183,7 +211,10 @@ fn analyze_dem_with_timeout(
             return Err(ExportError::OutputInvalid);
         }
     }
-    Ok(session)
+    Ok(PreparedExport {
+        directory: dir,
+        session,
+    })
 }
 
 fn wait_for_output(mut child: Child, zip: &Path, timeout: Duration) -> Result<(), ExportError> {

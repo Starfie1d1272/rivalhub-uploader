@@ -116,4 +116,69 @@ impl Problem {
             exit,
         )
     }
+
+    pub fn job(command: &'static str, error: rivalhub_uploader::job::JobError) -> (Self, u8) {
+        use rivalhub_uploader::job::JobError::*;
+        let (code, next_action, exit) = match error {
+            InvalidRoot => (
+                "JOB_ROOT_INVALID",
+                "Choose a dedicated private application-data directory.",
+                2,
+            ),
+            InvalidBinding => (
+                "JOB_BINDING_INVALID",
+                "Verify the actual site and active pairing identifier.",
+                2,
+            ),
+            InvalidId => (
+                "JOB_ID_INVALID",
+                "Choose a committed 64-character job ID.",
+                2,
+            ),
+            NotFound => (
+                "JOB_NOT_FOUND",
+                "Locate the prepared job in its original job directory.",
+                2,
+            ),
+            Input(e) => return (Self::input(command, e), 2),
+            Export(e) => return Self::export(command, e),
+            UntrustedAnalysis => ("JOB_SOURCE_UNTRUSTED", "Review the source via analyze.", 3),
+            InvalidDirectory => (
+                "INVALID_DIRECTORY",
+                "Choose a valid local RivalHub catalog.",
+                2,
+            ),
+            Materialize(_) => (
+                "JOB_EVIDENCE_UNAVAILABLE",
+                "Recheck plan and evidence for the selected target.",
+                3,
+            ),
+            InvalidRequest => (
+                "JOB_REQUEST_INVALID",
+                "Recheck the selected target and analysis.",
+                2,
+            ),
+            Integrity => (
+                "JOB_INTEGRITY_MISMATCH",
+                "Keep the existing job and review its original inputs.",
+                5,
+            ),
+            Storage => (
+                "JOB_STORAGE_FAILED",
+                "Check the local private job directory.",
+                6,
+            ),
+        };
+        (
+            Self {
+                command,
+                status: "blocked",
+                stage: "job",
+                code,
+                retryable: false,
+                next_action,
+            },
+            exit,
+        )
+    }
 }
