@@ -730,6 +730,9 @@ mod tests {
         );
         assert_eq!(job.manifest().source_schema_version, "cs2-demo-format/3.2");
         assert_eq!(job.manifest().source_exporter_version, "6.2.0");
+        let mut archive = zip::ZipArchive::new(File::open(job.archive_path()).unwrap()).unwrap();
+        assert!(archive.by_name("duels.json").unwrap().size() > 0);
+        drop(archive);
         assert_eq!(
             fs::read_dir(job.archive_path().parent().unwrap())
                 .unwrap()

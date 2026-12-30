@@ -53,6 +53,8 @@ fn offline_input_failures_are_structured() {
     let json_flag = OsStr::new("--json");
 
     let schema = cli(&[OsStr::new("schema")], 0);
+    assert_eq!(schema["input"]["dem"]["archiveMode"], "research");
+    assert_eq!(schema["input"]["dem"]["compressionLevel"], 3);
     let limit = schema["input"]["maxBytes"].as_u64().unwrap();
     assert!(limit > 10 * 1024 * 1024);
     assert_eq!(
