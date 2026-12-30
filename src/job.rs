@@ -183,8 +183,17 @@ impl JobStore {
     }
 
     pub fn prepare_dem(&self, demo: &Path, exporter: &Path) -> Result<PreparedMap, JobError> {
-        let prepared =
-            exporter::prepare_dem_in(demo, exporter, &self.root).map_err(JobError::Export)?;
+        self.prepare_dem_cancellable(demo, exporter, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn prepare_dem_cancellable(
+        &self,
+        demo: &Path,
+        exporter: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<PreparedMap, JobError> {
+        let prepared = exporter::prepare_dem_in(demo, exporter, &self.root, cancelled)
+            .map_err(JobError::Export)?;
         Ok(PreparedMap {
             directory: prepared.directory,
             session: prepared.session,
@@ -454,18 +463,40 @@ pub fn prepare_file(
     binding: JobBinding,
     selection: Selection<'_>,
 ) -> Result<PreparedJob, JobError> {
+    prepare_file_cancellable(
+        job_root,
+        source,
+        exporter,
+        snapshot,
+        binding,
+        selection,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub fn prepare_file_cancellable(
+    job_root: &Path,
+    source: &Path,
+    exporter: Option<&Path>,
+    snapshot: &Path,
+    binding: JobBinding,
+    selection: Selection<'_>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<PreparedJob, JobError> {
     if !binding.valid() {
         return Err(JobError::InvalidBinding);
     }
+    exporter::check_cancelled(cancelled).map_err(JobError::Export)?;
     let store = JobStore::open(job_root)?;
     let bytes =
         read_file_bounded(snapshot, MAX_DIRECTORY_BYTES).map_err(|_| JobError::InvalidDirectory)?;
     let catalog: Directory =
         serde_json::from_slice(&bytes).map_err(|_| JobError::InvalidDirectory)?;
     let map = match exporter {
-        Some(path) => store.prepare_dem(source, path)?,
+        Some(path) => store.prepare_dem_cancellable(source, path, cancelled)?,
         None => store.prepare_zip(source)?,
     };
+    exporter::check_cancelled(cancelled).map_err(JobError::Export)?;
     store.freeze(map, binding, &catalog, selection)
 }
 
@@ -620,6 +651,14 @@ pub(crate) mod tests {
     }
 
     pub(super) fn catalog_for(map: &PreparedMap) -> (Directory, Target) {
+        let catalog = fixture_catalog(map);
+        let target =
+            serde_json::from_value(catalog["events"][0]["series"][0]["maps"][0]["target"].clone())
+                .unwrap();
+        (serde_json::from_value(catalog).unwrap(), target)
+    }
+
+    pub(crate) fn fixture_catalog(map: &PreparedMap) -> Value {
         let AnalysisResult::Ok { facts, .. } = map.session().result() else {
             panic!("expected full map")
         };
@@ -649,8 +688,7 @@ pub(crate) mod tests {
         official["scoreA"] = obs["match"]["teamBScore"].clone();
         official["scoreB"] = obs["match"]["teamAScore"].clone();
         official["lineup"] = json!(lineup);
-        let target: Target = serde_json::from_value(official["target"].clone()).unwrap();
-        (serde_json::from_value(catalog).unwrap(), target)
+        catalog
     }
 
     #[test]

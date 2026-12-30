@@ -175,37 +175,67 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     // A nonexistent exporter proves the fast path does not verify or launch it.
     assert!(
         matches!(store.prepare_authorized(&raw, Some(&raw.with_extension("missing-exe")),
-        &client, selection()).unwrap(),
+        &client, selection(), &std::sync::atomic::AtomicBool::new(false)).unwrap(),
         LivePreparation::Existing { synced: true, import_id, .. } if import_id == IMPORT)
     );
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Existing { synced: true, .. }
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::ArchiveStatusUnknown)
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::CurrentTargetChanged)
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::ArchivePreconditionUnsupported)
     ));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 
     let LivePreparation::Prepared(job) = store
-        .prepare_authorized(&source(), None, &client, selection())
+        .prepare_authorized(
+            &source(),
+            None,
+            &client,
+            selection(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
         .unwrap()
     else {
         panic!("existing import must produce an archive-only job")
@@ -222,9 +252,13 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         EvidenceProgress::Observed { .. }
     ));
     let blocked = store
-        .execute_authorized(&id, &client, Action::ArchiveRetry, |_| {
-            panic!("old server must not authorize any write")
-        })
+        .execute_authorized(
+            &id,
+            &client,
+            Action::ArchiveRetry,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("old server must not authorize any write"),
+        )
         .unwrap()
         .1;
     assert!(
@@ -232,10 +266,16 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         if failure.code == crate::job::state::FailureCode::ArchivePreconditionUnsupported)
     );
     let upload = store
-        .execute_authorized(&id, &client, Action::ArchiveRetry, |binding| {
-            assert_eq!(binding.pairing_id, ACTIVE);
-            Ok(())
-        })
+        .execute_authorized(
+            &id,
+            &client,
+            Action::ArchiveRetry,
+            &std::sync::atomic::AtomicBool::new(false),
+            |binding| {
+                assert_eq!(binding.pairing_id, ACTIVE);
+                Ok(())
+            },
+        )
         .unwrap()
         .1;
     assert_eq!(upload.execution_exit(), 0);
@@ -251,10 +291,22 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     // Reopening the same job does not lose known archive bytes/receipt, and a
     // later replacement import is not allowed to borrow that receipt.
     let _ = store
-        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .execute_authorized(
+            &id,
+            &client,
+            Action::Resume,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("never writes"),
+        )
         .unwrap();
     let (_, changed) = store
-        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .execute_authorized(
+            &id,
+            &client,
+            Action::Resume,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("never writes"),
+        )
         .unwrap();
     assert!(matches!(
         changed.evidence,
@@ -457,4 +509,163 @@ fn candidate_mutations_open_no_connection_for_remote_or_unbound_identity() {
         AuthorizedTransport::isolated_with(local, &vault),
         Err(AuthError::NoPairingIdentity)
     ));
+}
+
+#[test]
+#[ignore = "uses the pinned public map ZIP and a loopback HTTP site"]
+fn cancelled_mutations_reopen_receipts_and_reconcile_before_exact_archive_retry() {
+    use crate::{
+        evidence::{Directory, Selection},
+        job::{
+            JobBinding, JobStore,
+            state::{Action, ArchiveProgress, EvidenceProgress},
+            tests::{fixture_catalog, test_root},
+        },
+    };
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static OBSERVATION: OnceLock<(Value, String, String)> = OnceLock::new();
+    static ARCHIVE: OnceLock<(String, u64)> = OnceLock::new();
+    const ROW: &str = "/events/0/series/0/maps/0";
+
+    fn directory(r: Request, current: bool, archive: bool) -> Value {
+        assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+        assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+        let (pending, demo, _) = OBSERVATION.get().unwrap();
+        let mut value = pending.clone();
+        let map = value.pointer_mut(ROW).unwrap();
+        if current {
+            map["demoStatus"] = json!("synced");
+            map["demoSha256"] = json!(demo);
+            map["importId"] = json!(IMPORT);
+        }
+        map["hasArchive"] = json!(archive);
+        value
+    }
+    fn archive(r: &Request) -> (&str, u64) {
+        assert_eq!(
+            r.line,
+            format!("PUT /api/integrations/dak/imports/{IMPORT}/archive HTTP/1.1")
+        );
+        assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+        assert_eq!(r.headers["x-archive-current-map"], MAP);
+        assert_eq!(r.headers["x-archive-current-revision"], REVISION);
+        let (hash, bytes) = ARCHIVE.get().unwrap();
+        assert_eq!(fingerprint(&r.body), *hash);
+        assert_eq!(r.body.len() as u64, *bytes);
+        (hash, *bytes)
+    }
+
+    let (site, worker) = site_server(vec![
+        |_, r| (200, "", directory(r, false, false)),
+        |_, r| {
+            let (_, demo, key) = OBSERVATION.get().unwrap();
+            assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
+            assert_eq!(r.headers["idempotency-key"], *key);
+            STOP.store(true, Ordering::Relaxed);
+            (
+                200,
+                "",
+                json!({"status":"synced","importId":IMPORT,"matchMapId":MAP,"demoSha256":demo,"issues":[]}),
+            )
+        },
+        |_, r| (200, "", directory(r, true, false)),
+        |_, r| {
+            archive(&r);
+            STOP.store(true, Ordering::Relaxed);
+            // The server consumed the bytes, but the client has no valid ACK.
+            (503, "", json!({}))
+        },
+        |_, r| (200, "", directory(r, true, true)),
+        |_, r| {
+            let (hash, bytes) = archive(&r);
+            (
+                200,
+                "",
+                json!({"status":"already_stored","importId":IMPORT,
+                "archiveSha256":hash,"byteSize":bytes,"precondition":"current/1"}),
+            )
+        },
+    ]);
+    let client = bound(site.clone());
+    let root = test_root();
+    let store = JobStore::open(root.path()).unwrap();
+    let source = std::path::PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let map = store.prepare_zip(&source).unwrap();
+    let mut catalog = fixture_catalog(&map);
+    catalog["archivePrecondition"] = json!("current/1");
+    let row = catalog.pointer_mut(ROW).unwrap();
+    row["target"]["evidenceRevision"] = json!(REVISION);
+    row["evidenceRevision"] = json!(REVISION);
+    let job = store
+        .freeze(
+            map,
+            JobBinding {
+                site_origin: site.origin().into(),
+                pairing_id: ACTIVE.into(),
+            },
+            &Directory::deserialize(catalog.clone()).unwrap(),
+            Selection {
+                match_map_id: MAP,
+                revision: REVISION,
+            },
+        )
+        .unwrap();
+    let m = job.manifest();
+    OBSERVATION
+        .set((
+            catalog,
+            m.demo_sha256.clone(),
+            m.idempotency_key.clone().unwrap(),
+        ))
+        .unwrap();
+    ARCHIVE
+        .set((m.archive_sha256.clone(), m.archive_bytes))
+        .unwrap();
+    let id = job.id().to_owned();
+    drop(job);
+
+    let run = |action| {
+        store
+            .execute_authorized(&id, &client, action, &STOP, |_| Ok(()))
+            .unwrap()
+            .1
+    };
+    STOP.store(true, Ordering::Relaxed);
+    let before_write = run(Action::Submit);
+    assert!(before_write.interrupted);
+    assert_eq!(before_write.evidence, EvidenceProgress::Prepared);
+    STOP.store(false, Ordering::Relaxed);
+
+    let post = run(Action::Submit);
+    assert!(post.interrupted);
+    assert!(
+        matches!(post.evidence, EvidenceProgress::Received { .. }),
+        "{post:?}"
+    );
+    assert_eq!(post.archive, ArchiveProgress::NotStarted);
+    assert_eq!(store.status(&id).unwrap().1, post);
+    STOP.store(false, Ordering::Relaxed);
+
+    let put = run(Action::Resume);
+    assert!(put.interrupted);
+    assert!(matches!(
+        put.archive,
+        ArchiveProgress::AwaitingReceipt { attempts: 1, .. }
+    ));
+    assert_eq!(store.status(&id).unwrap().1, put);
+    STOP.store(false, Ordering::Relaxed);
+
+    let reconciled = run(Action::Resume);
+    assert!(!reconciled.interrupted);
+    assert!(matches!(
+        reconciled.archive,
+        ArchiveProgress::Verified { .. }
+    ));
+    assert_eq!(reconciled.execution_exit(), 0);
+    worker.join().unwrap();
 }

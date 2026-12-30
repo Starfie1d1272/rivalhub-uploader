@@ -6,14 +6,14 @@ use super::{
 };
 use crate::{
     Severity,
-    auth::{AuthorizedTransport, Site},
+    auth::{self, AuthorizedTransport, Site},
     evidence::{CurrentMap, Directory, Selection},
     exporter::{self, ExportError},
     max_zip_bytes,
 };
 use cs2_demo_analysis::reader::{Inspection, inspect_zip};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Path};
+use std::{fs::File, path::Path, sync::atomic::AtomicBool};
 
 pub enum LivePreparation {
     Prepared(Box<PreparedJob>),
@@ -44,8 +44,41 @@ impl JobStore {
         site: Site,
         selection: Selection<'_>,
     ) -> Result<LivePreparation, StateError> {
+        self.prepare_isolated_cancellable(
+            source,
+            exporter,
+            site,
+            selection,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub fn prepare_isolated_cancellable(
+        &self,
+        source: &Path,
+        exporter: Option<&Path>,
+        site: Site,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<LivePreparation, StateError> {
         let client = AuthorizedTransport::isolated(site)?;
-        self.prepare_authorized(source, exporter, &client, selection)
+        self.prepare_authorized(source, exporter, &client, selection, cancelled)
+    }
+
+    /// Preflight with a pinned isolated session; stop if local pairing changed.
+    pub fn prepare_bound(
+        &self,
+        source: &Path,
+        exporter: Option<&Path>,
+        client: &AuthorizedTransport,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<LivePreparation, StateError> {
+        let current = auth::binding(&Site::parse(&client.binding().origin)?)?;
+        if &current != client.binding() {
+            return Err(StateError::Job(JobError::InvalidBinding));
+        }
+        self.prepare_authorized(source, exporter, client, selection, cancelled)
     }
 
     pub(crate) fn prepare_authorized(
@@ -54,7 +87,11 @@ impl JobStore {
         program: Option<&Path>,
         client: &AuthorizedTransport,
         selection: Selection<'_>,
+        cancelled: &AtomicBool,
     ) -> Result<LivePreparation, StateError> {
+        let checkpoint =
+            || exporter::check_cancelled(cancelled).map_err(|_| StateError::Interrupted);
+        checkpoint()?;
         // DEMs need only a bounded streaming hash until the directory says an
         // export is required. ZIPs need only the manifest, not DAK analysis.
         let zip_bytes = if program.is_none() {
@@ -70,9 +107,14 @@ impl JobStore {
                 Some(map.to_owned()),
             )
         } else {
-            (exporter::demo_hash(source).map_err(JobError::Export)?, None)
+            (
+                exporter::demo_hash(source, cancelled).map_err(JobError::Export)?,
+                None,
+            )
         };
+        checkpoint()?;
         let value = client.targets()?;
+        checkpoint()?;
         let guarded = value
             .get("archivePrecondition")
             .and_then(serde_json::Value::as_str)
@@ -105,7 +147,7 @@ impl JobStore {
         let job = match (import_id, demo_sha256, demo_status) {
             (None, None, "finished_pending_demo") => {
                 let map = if let Some(program) = program {
-                    self.prepare_dem(source, program)?
+                    self.prepare_dem_cancellable(source, program, cancelled)?
                 } else {
                     self.prepare_zip_bytes(zip_bytes.ok_or(StateError::Integrity)?)?
                 };
@@ -119,6 +161,7 @@ impl JobStore {
                 if actual != Some(&demo) {
                     return Err(JobError::UntrustedAnalysis.into());
                 }
+                checkpoint()?;
                 self.freeze(map, binding, &catalog, selection)?
             }
             (Some(import_id), Some(hash), status @ ("synced" | "needs_attention"))
@@ -150,7 +193,14 @@ impl JobStore {
                     target: target.clone(),
                     import_id: import_id.into(),
                 };
-                self.freeze_archive(source, program, zip_bytes, binding, existing, &demo)?
+                self.freeze_archive(
+                    source,
+                    program,
+                    zip_bytes,
+                    binding,
+                    (existing, &demo),
+                    cancelled,
+                )?
             }
             _ => {
                 return Ok(LivePreparation::Review(
@@ -167,8 +217,8 @@ impl JobStore {
         program: Option<&Path>,
         zip_bytes: Option<Vec<u8>>,
         binding: JobBinding,
-        existing: ExistingImport,
-        demo: &str,
+        (existing, demo): (ExistingImport, &str),
+        cancelled: &AtomicBool,
     ) -> Result<PreparedJob, JobError> {
         let directory = tempfile::Builder::new()
             .prefix(".pending-")
@@ -183,9 +233,10 @@ impl JobStore {
                 source,
                 program.ok_or(JobError::Integrity)?,
                 directory.path(),
+                cancelled,
             )
             .map_err(JobError::Export)?;
-            if exporter::demo_hash(source).map_err(JobError::Export)? != demo {
+            if exporter::demo_hash(source, cancelled).map_err(JobError::Export)? != demo {
                 return Err(JobError::Export(ExportError::SourceChanged));
             }
             read_private(&path, max_zip_bytes())?
@@ -212,6 +263,7 @@ impl JobStore {
         ) {
             return Err(JobError::UntrustedAnalysis);
         }
+        exporter::check_cancelled(cancelled).map_err(JobError::Export)?;
         let manifest = JobManifest {
             schema: JOB_SCHEMA.into(),
             binding,

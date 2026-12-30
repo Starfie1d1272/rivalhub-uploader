@@ -6,6 +6,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ pub enum ExportError {
     TemporaryUnavailable,
     LaunchFailed,
     TimedOut,
+    Cancelled,
     ExportFailed,
     OutputInvalid,
     SourceChanged,
@@ -91,7 +93,17 @@ pub fn analyze_dem(
     exporter: &Path,
     request: Request,
 ) -> Result<AnalysisSession, ExportError> {
-    analyze_dem_with_timeout(demo, exporter, request, TIMEOUT).map(|prepared| prepared.session)
+    analyze_dem_cancellable(demo, exporter, request, &AtomicBool::new(false))
+}
+
+pub fn analyze_dem_cancellable(
+    demo: &Path,
+    exporter: &Path,
+    request: Request,
+    cancelled: &AtomicBool,
+) -> Result<AnalysisSession, ExportError> {
+    analyze_dem_with_timeout(demo, exporter, request, TIMEOUT, cancelled)
+        .map(|prepared| prepared.session)
 }
 
 pub(crate) struct PreparedExport {
@@ -103,12 +115,13 @@ pub(crate) fn prepare_dem_in(
     demo: &Path,
     exporter: &Path,
     root: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<PreparedExport, ExportError> {
     let directory = tempfile::Builder::new()
         .prefix(".pending-")
         .tempdir_in(root)
         .map_err(|_| ExportError::TemporaryUnavailable)?;
-    export_into(demo, exporter, Request::Full, TIMEOUT, directory)
+    export_into(demo, exporter, Request::Full, TIMEOUT, directory, cancelled)
 }
 
 fn analyze_dem_with_timeout(
@@ -116,12 +129,13 @@ fn analyze_dem_with_timeout(
     exporter: &Path,
     request: Request,
     timeout: Duration,
+    cancelled: &AtomicBool,
 ) -> Result<PreparedExport, ExportError> {
     let directory = tempfile::Builder::new()
         .prefix("rivalhub-uploader-")
         .tempdir()
         .map_err(|_| ExportError::TemporaryUnavailable)?;
-    export_into(demo, exporter, request, timeout, directory)
+    export_into(demo, exporter, request, timeout, directory, cancelled)
 }
 
 fn export_into(
@@ -130,20 +144,22 @@ fn export_into(
     request: Request,
     timeout: Duration,
     dir: tempfile::TempDir,
+    cancelled: &AtomicBool,
 ) -> Result<PreparedExport, ExportError> {
     let demo = demo
         .canonicalize()
         .map_err(|_| ExportError::InputUnavailable)?;
-    export_zip(&demo, exporter, timeout, dir.path())?;
+    export_zip(&demo, exporter, timeout, dir.path(), cancelled)?;
     let session =
         analyze(&dir.path().join("map.zip"), request).map_err(|_| ExportError::OutputInvalid)?;
+    check_cancelled(cancelled)?;
     let report = match session.result() {
         crate::AnalysisResult::Ok { report, .. }
         | crate::AnalysisResult::Partial { report, .. }
         | crate::AnalysisResult::Blocked { report } => report,
     };
     if let Some(source) = &report.provenance {
-        if source.declared_demo_sha256.as_deref() != Some(demo_hash(&demo)?.as_str()) {
+        if source.declared_demo_sha256.as_deref() != Some(demo_hash(&demo, cancelled)?.as_str()) {
             return Err(ExportError::SourceChanged);
         }
         if source.schema_version != EXPORTER_SCHEMA || source.exporter_version != EXPORTER_VERSION {
@@ -160,8 +176,9 @@ pub(crate) fn export_archive_in(
     demo: &Path,
     exporter: &Path,
     dir: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<(), ExportError> {
-    export_zip(demo, exporter, TIMEOUT, dir)
+    export_zip(demo, exporter, TIMEOUT, dir, cancelled)
 }
 
 fn export_zip(
@@ -169,7 +186,9 @@ fn export_zip(
     exporter: &Path,
     timeout: Duration,
     dir: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<(), ExportError> {
+    check_cancelled(cancelled)?;
     let demo = demo
         .canonicalize()
         .map_err(|_| ExportError::InputUnavailable)?;
@@ -209,18 +228,20 @@ fn export_zip(
         }
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    check_cancelled(cancelled)?;
     let child = cmd.spawn().map_err(|_| ExportError::LaunchFailed)?;
-    wait_for_output(child, &zip, timeout)?;
+    wait_for_output(child, &zip, timeout, cancelled)?;
     fs::remove_file(&executable).map_err(|_| ExportError::TemporaryUnavailable)?;
     Ok(())
 }
 
-pub(crate) fn demo_hash(demo: &Path) -> Result<String, ExportError> {
+pub(crate) fn demo_hash(demo: &Path, cancelled: &AtomicBool) -> Result<String, ExportError> {
     let mut file = check_file(demo, MAX_DEM_BYTES)?.take(MAX_DEM_BYTES + 1);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut len = 0u64;
     loop {
+        check_cancelled(cancelled)?;
         let n = file
             .read(&mut buffer)
             .map_err(|_| ExportError::InputUnavailable)?;
@@ -236,7 +257,20 @@ pub(crate) fn demo_hash(demo: &Path) -> Result<String, ExportError> {
     Ok(hex(&hasher.finalize()))
 }
 
-fn wait_for_output(mut child: Child, zip: &Path, timeout: Duration) -> Result<(), ExportError> {
+pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), ExportError> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err(ExportError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_output(
+    mut child: Child,
+    zip: &Path,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), ExportError> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -254,7 +288,9 @@ fn wait_for_output(mut child: Child, zip: &Path, timeout: Duration) -> Result<()
                 return Err(ExportError::ExportFailed);
             }
         }
-        let error = if start.elapsed() >= timeout {
+        let error = if cancelled.load(Ordering::Relaxed) {
+            Some(ExportError::Cancelled)
+        } else if start.elapsed() >= timeout {
             Some(ExportError::TimedOut)
         } else if fs::metadata(zip).is_ok_and(|metadata| metadata.len() > max_zip_bytes()) {
             Some(ExportError::OutputInvalid)
@@ -298,6 +334,7 @@ mod tests {
             Path::new(&exporter),
             Request::Full,
             Duration::ZERO,
+            &AtomicBool::new(false),
         );
         assert!(matches!(timed, Err(ExportError::TimedOut)));
         assert_eq!(existing(), before);

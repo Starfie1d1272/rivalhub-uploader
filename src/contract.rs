@@ -8,6 +8,10 @@ use std::{
 pub const SCHEMA: &str = "rivalhub-uploader-result/1";
 
 pub fn emit<T: Serialize>(result: T, exit: u8) -> ExitCode {
+    ExitCode::from(if write(result).is_ok() { exit } else { 6 })
+}
+
+pub fn write<T: Serialize>(result: T) -> io::Result<()> {
     #[derive(Serialize)]
     struct Envelope<T> {
         #[serde(rename = "resultSchema")]
@@ -17,20 +21,15 @@ pub fn emit<T: Serialize>(result: T, exit: u8) -> ExitCode {
     }
 
     let mut out = io::stdout().lock();
-    if serde_json::to_writer(
+    serde_json::to_writer(
         &mut out,
         &Envelope {
             schema: SCHEMA,
             result,
         },
-    )
-    .is_err()
-        || out.write_all(b"\n").is_err()
-        || out.flush().is_err()
-    {
-        return ExitCode::from(6);
-    }
-    ExitCode::from(exit)
+    )?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 #[derive(Serialize)]
@@ -100,6 +99,7 @@ impl Problem {
                 6,
             ),
             TimedOut => ("EXPORT_TIMEOUT", "Retry the export locally.", 4),
+            Cancelled => ("CANCELLED", "Retry the original input.", 130),
             ExportFailed => ("EXPORT_FAILED", "Check the original Demo.", 2),
             OutputInvalid => ("EXPORT_OUTPUT_INVALID", "Check the original Demo.", 2),
             SourceChanged => ("DEMO_IDENTITY_MISMATCH", "Recheck the original Demo.", 2),
@@ -107,7 +107,7 @@ impl Problem {
         (
             Self {
                 command,
-                status: "blocked",
+                status: if exit == 130 { "cancelled" } else { "blocked" },
                 stage: "export",
                 code,
                 retryable: exit == 4,

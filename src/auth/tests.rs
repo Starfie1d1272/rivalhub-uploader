@@ -276,7 +276,40 @@ fn forbidden_redirect_and_invalid_approval_link_never_cross_the_origin() {
 #[test]
 #[ignore = "creates and removes only synthetic native entries for an ephemeral loopback port"]
 fn loopback_flow_with_real_windows_credential_manager() {
-    let (site, worker) = site_server(vec![start, pending, authorized, events, revoke]);
+    const RAW: &[u8] = b"synthetic raw input; verified using only its hash";
+    const MAP: &str = "10000000-0000-4000-8000-000000000004";
+    const REV: &str = "fixture-revision-1";
+    fn batch_directory(r: Request, ambiguous: bool) -> Value {
+        assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+        verify_bearer(&r);
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/directory-v1.json")).unwrap();
+        let maps = value["events"][0]["series"][0]["maps"]
+            .as_array_mut()
+            .unwrap();
+        let hash = fingerprint(std::str::from_utf8(RAW).unwrap());
+        maps[0]["demoSha256"] = json!(hash);
+        maps[0]["importId"] = json!(ACTIVE_ID);
+        maps[0]["demoStatus"] = json!("synced");
+        maps[0]["hasArchive"] = json!(true);
+        if ambiguous {
+            let mut duplicate = maps[0].clone();
+            let other = "10000000-0000-4000-8000-000000000011";
+            duplicate["id"] = json!(other);
+            duplicate["target"]["matchMapId"] = json!(other);
+            maps.push(duplicate);
+        }
+        value
+    }
+    let (site, worker) = site_server(vec![
+        start,
+        pending,
+        authorized,
+        events,
+        |_, r| (200, "", batch_directory(r, true)),
+        |_, r| (200, "", batch_directory(r, false)),
+        revoke,
+    ]);
     let native = NativeVault::available().unwrap();
     let _cleanup = Cleanup {
         vault: &native,
@@ -311,6 +344,34 @@ fn loopback_flow_with_real_windows_credential_manager() {
         run(&["targets"], 0)["contractVersion"],
         crate::evidence::DIRECTORY_SCHEMA
     );
+
+    let root = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    let source = root.path().join("batch raw 测试.dem");
+    let list = root.path().join("local jobs.ndjson");
+    std::fs::write(&source, RAW).unwrap();
+    let row = json!({"action":"prepare_submit", "source":source, "mapId":MAP, "revision":REV,
+        "exporter":root.path().join("unused.exe")});
+    std::fs::write(&list, format!("{row}\n{row}\n")).unwrap();
+    let out = std::process::Command::new(&binary)
+        .arg("batch")
+        .arg(&list)
+        .arg("--job-root")
+        .arg(root.path())
+        .args(["--site", site.origin(), "--isolated", "--ndjson"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["code"], "CURRENT_TARGET_CHANGED");
+    assert_eq!(rows[1]["code"], "ALREADY_SYNCED");
+    assert_eq!(rows[0]["exitCode"], 3);
+    assert_eq!(rows[1]["exitCode"], 0);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(ACCESS));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(ACCESS));
     assert_eq!(run(&["pair", "revoke"], 0)["revoked"], true);
     assert!(native.read(&site, Item::Active).unwrap().is_none());
     assert!(native.read(&site, Item::Pending).unwrap().is_none());
