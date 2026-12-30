@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
+        mpsc::{SyncSender, sync_channel},
     },
 };
 use tao::{
@@ -32,12 +32,14 @@ enum Command {
     Submit { index: usize },
     Jobs,
     Inspect { index: usize },
-    Recover,
+    ClearJob,
+    Recover { id: String, generation: u64 },
 }
 
 enum UiEvent {
     Command(Command),
     Reply(Reply),
+    BrowserOpened(bool),
 }
 
 fn config(mut args: impl Iterator<Item = OsString>) -> Result<Service, ()> {
@@ -114,7 +116,9 @@ pub(crate) fn run() -> Result<(), ()> {
     let mut busy = false;
     let mut closing = false;
     let mut approval = None::<String>;
-    let mut recovery = None;
+    let mut recovery = Recovery::default();
+    let mut opening_browser = false;
+    let browser_result = event_loop.create_proxy();
     let mut jobs = Vec::<String>::new();
     let mut has_preview = false;
     let send_json = move |method: &str, value: serde_json::Value| {
@@ -132,8 +136,7 @@ pub(crate) fn run() -> Result<(), ()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                cancel.store(true, Ordering::Relaxed);
-                sender.take();
+                shutdown(&cancel, &mut sender, &mut worker, !busy);
                 if busy {
                     closing = true;
                     send_json(
@@ -141,32 +144,36 @@ pub(crate) fn run() -> Result<(), ()> {
                         serde_json::json!({"message":"正在安全关闭…","cancellable":false}),
                     );
                 } else {
-                    if let Some(thread) = worker.take() {
-                        let _ = thread.join();
-                    }
                     *flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UiEvent::Reply(Reply {
-                view,
+                mut view,
                 authorize_url,
                 done,
             })) => {
                 if closing && done {
-                    if let Some(thread) = worker.take() {
-                        let _ = thread.join();
-                    }
+                    shutdown(&cancel, &mut sender, &mut worker, true);
                     *flow = ControlFlow::Exit;
                     return;
                 }
-                match &view {
+                match &mut view {
                     View::Pair { .. } => approval = authorize_url,
                     View::Jobs { rows } => jobs = rows.iter().map(|row| row.0.clone()).collect(),
-                    View::Job { id, next, .. } => {
-                        recovery = action(next).map(|action| (id.clone(), action))
+                    View::Job {
+                        id,
+                        next,
+                        generation,
+                        ..
+                    } => {
+                        *generation = recovery.show(id, action(next));
                     }
                     View::Preview { .. } => has_preview = true,
-                    View::Note { .. } => has_preview = false,
+                    View::PreviewExpired => has_preview = false,
+                    View::Note { .. } => {
+                        has_preview = false;
+                        recovery.clear();
+                    }
                 };
                 if done {
                     busy = false;
@@ -176,6 +183,13 @@ pub(crate) fn run() -> Result<(), ()> {
                 }
                 if let Ok(data) = serde_json::to_value(view) {
                     send_json("render", data);
+                }
+            }
+            Event::LoopDestroyed => shutdown(&cancel, &mut sender, &mut worker, true),
+            Event::UserEvent(UiEvent::BrowserOpened(opened)) => {
+                opening_browser = false;
+                if !opened && !busy && !closing {
+                    send_json("status", serde_json::json!("无法打开默认浏览器。"));
                 }
             }
             Event::UserEvent(UiEvent::Command(Command::Cancel)) if busy => {
@@ -194,20 +208,27 @@ pub(crate) fn run() -> Result<(), ()> {
                     Command::PairStart => {
                         approval = None;
                         has_preview = false;
+                        recovery.clear();
                         (Request::PairStart, "正在发起配对…")
                     }
                     Command::PairOpen => {
-                        if let Some(url) = &approval
-                            && !open_browser(url)
-                        {
-                            send_json(
-                                "render",
-                                serde_json::json!({"kind":"note","text":"无法打开默认浏览器。"}),
-                            );
+                        if let Some(url) = approval.clone().filter(|_| !opening_browser) {
+                            opening_browser = true;
+                            let report = browser_result.clone();
+                            #[cfg(target_os = "macos")]
+                            std::thread::spawn(move || {
+                                let _ =
+                                    report.send_event(UiEvent::BrowserOpened(open_browser(&url)));
+                            });
+                            #[cfg(target_os = "windows")]
+                            let _ = report.send_event(UiEvent::BrowserOpened(open_browser(&url)));
                         }
                         return;
                     }
-                    Command::PairPoll => (Request::PairPoll, "正在确认授权…"),
+                    Command::PairPoll => {
+                        recovery.clear();
+                        (Request::PairPoll, "正在确认授权…")
+                    }
                     Command::Pick => {
                         let Some(path) = rfd::FileDialog::new()
                             .set_parent(&window)
@@ -217,27 +238,34 @@ pub(crate) fn run() -> Result<(), ()> {
                             return;
                         };
                         has_preview = false;
-                        recovery = None;
+                        recovery.clear();
+                        send_json("clearJob", serde_json::Value::Null);
                         (Request::Preview(path), "正在读取文件和匹配比赛…")
                     }
                     Command::Submit { index } if has_preview && index < 64 => {
                         has_preview = false;
-                        recovery = None;
+                        recovery.clear();
                         (Request::Submit(index), "正在复核比赛和上传…")
                     }
                     Command::Jobs => {
                         has_preview = false;
-                        recovery = None;
+                        recovery.clear();
                         (Request::Jobs, "正在读取本地任务…")
                     }
                     Command::Inspect { index } => {
                         let Some(id) = jobs.get(index).cloned() else {
                             return;
                         };
+                        recovery.clear();
                         (Request::Inspect(id), "正在核对本地任务…")
                     }
-                    Command::Recover => {
-                        let Some((id, action)) = recovery.take() else {
+                    Command::ClearJob => {
+                        recovery.clear();
+                        send_json("clearJob", serde_json::Value::Null);
+                        return;
+                    }
+                    Command::Recover { id, generation } => {
+                        let Some(action) = recovery.accept(&id, generation) else {
                             return;
                         };
                         (Request::Execute { id, action }, "正在核对回执与归档…")
@@ -265,6 +293,50 @@ pub(crate) fn run() -> Result<(), ()> {
             _ => {}
         }
     });
+}
+
+fn shutdown(
+    cancel: &AtomicBool,
+    sender: &mut Option<SyncSender<Request>>,
+    worker: &mut Option<std::thread::JoinHandle<()>>,
+    wait: bool,
+) {
+    cancel.store(true, Ordering::Relaxed);
+    sender.take();
+    if wait && let Some(worker) = worker.take() {
+        let _ = worker.join();
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    epoch: u64,
+    active: Option<(String, Action)>,
+}
+
+impl Recovery {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active = None;
+    }
+
+    fn show(&mut self, id: &str, action: Option<Action>) -> u64 {
+        self.clear();
+        self.active = action.map(|action| (id.into(), action));
+        self.epoch
+    }
+
+    fn accept(&mut self, id: &str, epoch: u64) -> Option<Action> {
+        if epoch != self.epoch
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|(current, _)| current != id)
+        {
+            return None;
+        }
+        self.active.take().map(|(_, action)| action)
+    }
 }
 
 fn action(next: &str) -> Option<Action> {
@@ -298,6 +370,49 @@ fn open_browser(url: &str) -> bool {
 fn open_browser(url: &str) -> bool {
     std::process::Command::new("/usr/bin/open")
         .arg(url)
-        .spawn()
-        .is_ok()
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_loop_shutdown_cancels_and_joins_even_without_window_close() {
+        let (sender, receiver) = sync_channel(1);
+        let mut sender = Some(sender);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let observed = Arc::new(AtomicBool::new(false));
+        let result = observed.clone();
+        let mut worker = Some(std::thread::spawn(move || {
+            let disconnected = matches!(
+                receiver.recv_timeout(std::time::Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            result.store(
+                disconnected && signal.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }));
+        shutdown(&cancel, &mut sender, &mut worker, true);
+        shutdown(&cancel, &mut sender, &mut worker, true);
+        assert!(sender.is_none() && worker.is_none() && observed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn recovering_from_a_stale_job_view_cannot_act_on_the_new_job() {
+        let mut active = Recovery::default();
+        let a = active.show("earlier", Some(Action::Resume));
+        let b = active.show("new", Some(Action::Submit));
+        assert_eq!(active.accept("earlier", a), None);
+        assert_eq!(active.accept("new", a), None);
+        assert_eq!(active.accept("earlier", b), None);
+        assert_eq!(active.accept("new", b), Some(Action::Submit));
+        assert_eq!(active.accept("new", b), None);
+        let c = active.show("new", Some(Action::ArchiveRetry));
+        active.clear();
+        assert_eq!(active.accept("new", c), None);
+    }
 }

@@ -3,7 +3,10 @@ use rivalhub_uploader::{
     job::{
         JobError, JobStore, LivePreparation, PreparationReview,
         preview::{Preview, PreviewError},
-        state::{Action, ArchiveProgress, CurrentEvidence, EvidenceProgress, JobState, StateError},
+        state::{
+            Action, ArchiveProgress, CurrentEvidence, EvidenceProgress, FailureCode, JobState,
+            StateError,
+        },
     },
 };
 use serde::Serialize;
@@ -41,17 +44,21 @@ pub(crate) enum View {
         rows: Vec<Row>,
         selected: Option<usize>,
         truncated: bool,
+        conflicting_imports: bool,
     },
     Jobs {
         rows: Vec<(String, String)>,
     },
     Job {
         id: String,
+        generation: u64,
         evidence: &'static str,
         archive: &'static str,
         next: &'static str,
         interrupted: bool,
+        notice: Option<&'static str>,
     },
+    PreviewExpired,
     Note {
         text: &'static str,
     },
@@ -114,9 +121,7 @@ impl Service {
             if preview.as_ref().is_some_and(Preview::expired) {
                 preview = None;
                 publish(Reply {
-                    view: View::Note {
-                        text: "预览已过期，请重新选择文件。",
-                    },
+                    view: View::PreviewExpired,
                     authorize_url: None,
                     done: false,
                 });
@@ -216,6 +221,7 @@ impl Service {
                                     },
                                 ),
                                 truncated: summary.choices.len() > DISPLAY_LIMIT,
+                                conflicting_imports: summary.conflicting_imports,
                             };
                             preview = Some(result);
                             Reply::done(view)
@@ -309,24 +315,48 @@ impl Service {
             Err(err) => {
                 // Preserve receipt/status after a failed post-submit read; do not retry here.
                 if let Ok(state) = store.status_for_site(id, &self.site) {
-                    let mut reply = job_view(&state);
-                    if let View::Job { ref mut next, .. } = reply.view {
-                        *next = match err {
-                            StateError::Busy => "wait",
-                            StateError::Auth(_) | StateError::Job(JobError::InvalidBinding) => {
-                                "pair"
-                            }
-                            StateError::Integrity | StateError::Storage => "review",
-                            _ => *next,
-                        };
-                    }
-                    reply
+                    failed_job_view(&state, err)
                 } else {
                     Error::from(err).reply()
                 }
             }
         }
     }
+}
+
+fn failed_job_view(state: &JobState, error: StateError) -> Reply {
+    let mut reply = job_view(state);
+    if let View::Job { next, notice, .. } = &mut reply.view {
+        *next = match error {
+            StateError::Busy => "wait",
+            StateError::Job(JobError::InvalidBinding) => "review",
+            StateError::Auth(
+                AuthError::NoCredential
+                | AuthError::NoPairingIdentity
+                | AuthError::Http {
+                    status: 401 | 403, ..
+                },
+            ) => "pair",
+            StateError::Auth(auth) if auth.retryable() => *next,
+            StateError::Auth(AuthError::CredentialUnavailable) => "wait",
+            StateError::Auth(_)
+            | StateError::Integrity
+            | StateError::Storage
+            | StateError::EarlierEvidence(_)
+            | StateError::StaleEvidence(_) => "review",
+            _ => *next,
+        };
+        *notice = Some(match error {
+            StateError::Auth(auth) => auth_message(auth),
+            StateError::Job(JobError::InvalidBinding) => "任务所属配对已变化，请核对原配对。",
+            StateError::Busy => "任务正在另一个入口执行，请稍后查看。",
+            StateError::EarlierEvidence(_) | StateError::StaleEvidence(_) => {
+                "已有一项未决任务，请在本地任务中核对。"
+            }
+            _ => "请核对本地任务状态。",
+        });
+    }
+    reply
 }
 
 fn job_view(state: &JobState) -> Reply {
@@ -351,12 +381,34 @@ fn job_view(state: &JobState) -> Reply {
         ArchiveProgress::PresentUnknown => "归档待核对",
         ArchiveProgress::Blocked { .. } => "归档待处理",
     };
+    let evidence_failure = match &state.evidence {
+        EvidenceProgress::AwaitingReceipt { last_failure, .. } => last_failure.as_ref(),
+        EvidenceProgress::Rejected { failure, .. } | EvidenceProgress::Review { failure } => {
+            Some(failure)
+        }
+        _ => None,
+    };
+    let archive_failure = match &state.archive {
+        ArchiveProgress::AwaitingReceipt { last_failure, .. } => last_failure.as_ref(),
+        ArchiveProgress::Blocked { failure, .. } => Some(failure),
+        _ => None,
+    };
+    let notice = archive_failure
+        .or(evidence_failure)
+        .and_then(|f| match f.code {
+            FailureCode::ArchiveTooLarge => Some("数据包超过站点允许的大小，已保留统计回执。"),
+            FailureCode::EvidenceTooLarge => Some("统计证据超过上传上限，请核对导出内容。"),
+            FailureCode::ContentConflict => Some("网站已存在不同内容，请核对目标和现有记录。"),
+            _ => None,
+        });
     Reply::done(View::Job {
         id: state.job_id.clone(),
+        generation: 0,
         evidence,
         archive,
         next: state.next_action(),
         interrupted: state.interrupted,
+        notice,
     })
 }
 
@@ -401,7 +453,11 @@ impl Error {
     }
 }
 fn auth_error(error: AuthError) -> Reply {
-    Reply::note(match error {
+    Reply::note(auth_message(error))
+}
+
+fn auth_message(error: AuthError) -> &'static str {
+    match error {
         AuthError::NoPairingIntent => "请先开始配对。",
         AuthError::NoCredential
         | AuthError::NoPairingIdentity
@@ -413,7 +469,7 @@ fn auth_error(error: AuthError) -> Reply {
         AuthError::Http { status: 403, .. } => "此设备暂无赛事访问权限。",
         AuthError::Http { status: 429, .. } => "请求较多，请稍后重试。",
         _ => "站点未能完成请求，请核对连接。",
-    })
+    }
 }
 fn safe_text(value: &str) -> String {
     value
@@ -423,4 +479,61 @@ fn safe_text(value: &str) -> String {
         })
         .take(80)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rivalhub_uploader::job::state::STATE_SCHEMA;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn desktop_recovery_keeps_its_action_when_the_site_is_temporarily_unreachable() {
+        let mut state = JobState {
+            schema: STATE_SCHEMA.into(),
+            job_id: "a".repeat(64),
+            evidence: EvidenceProgress::Prepared,
+            archive: ArchiveProgress::NotStarted,
+            interrupted: false,
+            unresolved_since_unix: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ),
+        };
+        for (evidence, expected) in [
+            (EvidenceProgress::Prepared, "submit"),
+            (
+                EvidenceProgress::AwaitingReceipt {
+                    attempts: 1,
+                    last_failure: None,
+                },
+                "resume",
+            ),
+        ] {
+            state.evidence = evidence;
+            for error in [
+                AuthError::Transport,
+                AuthError::Timeout,
+                AuthError::Http {
+                    status: 429,
+                    retry_after: Some(30),
+                },
+            ] {
+                let result = failed_job_view(&state, StateError::Auth(error));
+                assert!(
+                    matches!(result.view, View::Job { next, notice: Some(_), .. } if next == expected)
+                );
+            }
+        }
+        let result = failed_job_view(
+            &state,
+            StateError::Auth(AuthError::Http {
+                status: 401,
+                retry_after: None,
+            }),
+        );
+        assert!(matches!(result.view, View::Job { next: "pair", .. }));
+    }
 }

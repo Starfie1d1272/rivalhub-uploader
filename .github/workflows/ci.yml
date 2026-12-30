@@ -103,4 +103,7 @@ jobs:
 
       - name: Build the desktop candidate without opening a window
         if: matrix.kind == 'desktop'
-        run: cargo build --locked --features desktop --bin rivalhub-uploader-desktop
+        run: |
+          cargo build --locked --features desktop --bin rivalhub-uploader-desktop
+          cargo test --locked --features desktop --bin rivalhub-uploader-desktop
+          node --test tests/desktop-ui.test.cjs

@@ -36,6 +36,7 @@ pub struct PreviewSummary {
     pub score: [u32; 2],
     pub choices: Vec<Choice>,
     pub selected: Option<String>,
+    pub conflicting_imports: bool,
 }
 
 pub struct Preview {
@@ -69,34 +70,49 @@ fn choose(
     directory: &Directory,
     first: crate::evidence::Plan,
 ) -> PreviewSummary {
+    let sites_with_hash = observed
+        .declared_demo_sha256
+        .as_deref()
+        .map_or(0, |hash| directory.demo_hash_count(hash));
+    let mut choices: Vec<_> = first
+        .candidates
+        .into_iter()
+        .map(|candidate| {
+            // Match the current-map preflight: a hash owned by any other map
+            // forbids this target, including when the other row is not a candidate.
+            let available =
+                candidate.selectable() && sites_with_hash == usize::from(candidate.same_demo_hash);
+            let t = candidate.target;
+            let (event, team_a, team_b, score, completed_at) = match directory.match_label(&t) {
+                Some((event, a, b, score, date)) => (event, a, b, Some(score), date),
+                None => (String::new(), String::new(), String::new(), None, None),
+            };
+            Choice {
+                available,
+                map_id: t.match_map_id,
+                revision: t.evidence_revision,
+                event,
+                team_a,
+                team_b,
+                score,
+                completed_at,
+                map: t.expected_map_name,
+                order: t.map_order,
+            }
+        })
+        .collect();
+    let selected = first
+        .selected_match_map_id
+        .filter(|id| choices.iter().any(|row| &row.map_id == id && row.available));
+    // Keep exact and actionable choices visible before clues when the host
+    // limits how many rows are shown. Preserve matcher order for equal rows.
+    choices.sort_by_key(|row| (!row.available, Some(&row.map_id) != selected.as_ref()));
     PreviewSummary {
         map: observed.map_name.clone(),
         score: observed.score,
-        selected: first.selected_match_map_id,
-        choices: first
-            .candidates
-            .into_iter()
-            .map(|candidate| {
-                let available = candidate.selectable();
-                let t = candidate.target;
-                let (event, team_a, team_b, score, completed_at) = match directory.match_label(&t) {
-                    Some((event, a, b, score, date)) => (event, a, b, Some(score), date),
-                    None => (String::new(), String::new(), String::new(), None, None),
-                };
-                Choice {
-                    available,
-                    map_id: t.match_map_id,
-                    revision: t.evidence_revision,
-                    event,
-                    team_a,
-                    team_b,
-                    score,
-                    completed_at,
-                    map: t.expected_map_name,
-                    order: t.map_order,
-                }
-            })
-            .collect(),
+        choices,
+        selected,
+        conflicting_imports: sites_with_hash > 1,
     }
 }
 

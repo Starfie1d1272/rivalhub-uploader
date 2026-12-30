@@ -54,3 +54,8 @@ CI links both desktop targets without starting a GUI. The headless fixture test
 verifies ambiguity and equality of the desktop/CLI frozen job against real ZIP
 bytes and a read-only loopback catalog. Neither replaces graphical acceptance
 or proves upgrade, signing, distribution, or production behavior.
+
+Normal preview expiry drops its in-memory analysis and owned temporary archive.
+An abrupt process or power failure can still leave an uncommitted staging
+directory, as with the CLI. It is not eligible for recovery or automatic cleanup;
+proper cross-process orphan cleanup remains a separate G acceptance item.

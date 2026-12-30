@@ -109,12 +109,7 @@ impl Directory {
     /// Identity-only lookup. Any duplicate hash (even an ineligible map)
     /// falls back to the regular planner and its explicit review path.
     pub(crate) fn unique_existing(&self, demo: &str, name: Option<&str>) -> Option<ObservedMap> {
-        let mut matches = self
-            .events
-            .iter()
-            .flat_map(|e| &e.series)
-            .flat_map(|s| &s.maps)
-            .filter(|m| m.demo_sha256.as_deref() == Some(demo));
+        let mut matches = self.with_demo_hash(demo);
         let map = matches.next()?;
         if matches.next().is_some() || name.is_some_and(|name| name != map.map_name) {
             return None;
@@ -126,6 +121,18 @@ impl Directory {
             players: Vec::new(),
             played_utc_day: None,
         })
+    }
+
+    fn with_demo_hash<'a>(&'a self, demo: &'a str) -> impl Iterator<Item = &'a WebsiteMap> {
+        self.events
+            .iter()
+            .flat_map(|e| &e.series)
+            .flat_map(|s| &s.maps)
+            .filter(move |m| m.demo_sha256.as_deref() == Some(demo))
+    }
+
+    pub(crate) fn demo_hash_count(&self, demo: &str) -> usize {
+        self.with_demo_hash(demo).take(2).count()
     }
 
     pub(crate) fn match_label(
