@@ -23,6 +23,10 @@ pub fn analyze(path: &Path, request: Request) -> Result<AnalysisSession, InputEr
 }
 
 fn read_zip(path: &Path) -> Result<Vec<u8>, InputError> {
+    read_file_bounded(path, max_zip_bytes())
+}
+
+pub(crate) fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, InputError> {
     // Identify non-file inputs before opening them (e.g. a named pipe).
     if !path
         .metadata()
@@ -36,7 +40,6 @@ fn read_zip(path: &Path) -> Result<Vec<u8>, InputError> {
     if !metadata.is_file() {
         return Err(InputError::NotAFile);
     }
-    let limit = max_zip_bytes();
     if metadata.len() > limit {
         return Err(InputError::TooLarge);
     }
