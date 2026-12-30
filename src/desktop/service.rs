@@ -1,5 +1,5 @@
 use rivalhub_uploader::{
-    auth::{self, AuthError, PairingState, Site},
+    auth::{self, AuthError, PairingPermit, PairingState, Site, StartedPairing},
     job::{
         JobError, JobStore, LivePreparation, PreparationReview,
         preview::{Preview, PreviewError},
@@ -17,18 +17,43 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) enum Request {
     PairStatus,
-    PairStart,
-    PairPoll,
-    Preview(PathBuf),
-    Submit(usize),
+    PairStart {
+        generation: u64,
+        permit: PairingPermit,
+    },
+    PairCancel {
+        generation: u64,
+    },
+    Pick(Vec<PathBuf>),
+    Submit {
+        index: usize,
+        row: String,
+        generation: u64,
+    },
+    Skip {
+        row: String,
+        generation: u64,
+    },
+    CancelBatch,
+    InspectBatch {
+        row: String,
+        generation: u64,
+    },
+    RetryBatch {
+        row: String,
+        generation: u64,
+    },
     Jobs,
     Inspect(String),
-    Execute { id: String, action: Action },
+    Execute {
+        id: String,
+        action: Action,
+    },
 }
 
 #[derive(Serialize)]
@@ -37,8 +62,21 @@ pub(crate) enum View {
     Pair {
         status: &'static str,
         can_open: bool,
+        connected: bool,
+        generation: u64,
+        waiting: bool,
+        cancelled: bool,
+        open_once: bool,
+    },
+    Batch {
+        generation: u64,
+        rows: Vec<BatchRow>,
+        active: Option<String>,
+        busy: bool,
     },
     Preview {
+        file: String,
+        row_id: String,
         generation: u64,
         map: String,
         score: [u32; 2],
@@ -48,11 +86,13 @@ pub(crate) enum View {
         conflicting_imports: bool,
     },
     Jobs {
+        generation: u64,
         rows: Vec<(String, String)>,
     },
     Job {
         id: String,
         generation: u64,
+        phase: &'static str,
         evidence: &'static str,
         archive: &'static str,
         next: &'static str,
@@ -68,6 +108,10 @@ pub(crate) enum View {
 #[derive(Serialize)]
 pub(crate) struct Row {
     label: String,
+    teams: String,
+    detail: String,
+    date: String,
+    map_id: String,
     pub(crate) enabled: bool,
 }
 
@@ -91,14 +135,217 @@ impl Reply {
 }
 
 impl Reply {
-    fn authorization(status: &'static str, url: Option<String>) -> Self {
+    fn authorization(
+        status: &'static str,
+        connected: bool,
+        generation: u64,
+        flight: Option<&PairFlight>,
+        cancelled: bool,
+        open_once: bool,
+    ) -> Self {
         Self {
             view: View::Pair {
                 status,
-                can_open: url.is_some(),
+                connected,
+                generation,
+                waiting: flight.is_some(),
+                can_open: flight.is_some(),
+                cancelled,
+                open_once,
             },
-            authorize_url: url,
+            authorize_url: flight.map(|flight| flight.started.authorize_url().to_owned()),
             done: true,
+        }
+    }
+}
+
+struct PairFlight {
+    generation: u64,
+    started: StartedPairing,
+    permit: PairingPermit,
+    deadline: Instant,
+    next: Instant,
+}
+
+fn pairing_deadline(expires_at: &str) -> Instant {
+    let unix =
+        time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+            .map(|expires| expires.unix_timestamp())
+            .unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    Instant::now() + Duration::from_secs(unix.saturating_sub(now).clamp(0, 600) as u64)
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct BatchRow {
+    pub(crate) id: String,
+    name: String,
+    phase: &'static str,
+    message: String,
+    #[serde(rename = "match")]
+    matched: Option<String>,
+    pub(crate) job_id: Option<String>,
+    pub(crate) retryable: bool,
+}
+
+struct Entry {
+    path: PathBuf,
+    view: BatchRow,
+}
+
+struct Batch<T = Preview> {
+    entries: Vec<Entry>,
+    active: Option<usize>,
+    generation: u64,
+    preview: Option<(u64, T)>,
+}
+
+impl<T> Default for Batch<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            active: None,
+            generation: 0,
+            preview: None,
+        }
+    }
+}
+
+impl<T> Batch<T> {
+    fn snapshot(&mut self, busy: bool) -> Reply {
+        self.generation += 1;
+        Reply {
+            view: View::Batch {
+                generation: self.generation,
+                rows: self.entries.iter().map(|row| row.view.clone()).collect(),
+                active: self.active.map(|i| self.entries[i].view.id.clone()),
+                busy,
+            },
+            authorize_url: None,
+            done: !busy,
+        }
+    }
+
+    fn append(&mut self, paths: Vec<PathBuf>) -> bool {
+        // Native picker owns paths. Bound the rendered table and all retained
+        // path metadata; reject over-limit selections as a whole.
+        if self.entries.len().saturating_add(paths.len()) > 512 {
+            return false;
+        }
+        for path in paths {
+            if self.entries.iter().any(|r| {
+                r.path == path
+                    && matches!(
+                        r.view.phase,
+                        "waiting" | "parsing" | "selecting" | "uploading"
+                    )
+            }) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|name| safe_text(&name.to_string_lossy()))
+                .unwrap_or_default();
+            self.entries.push(Entry {
+                path,
+                view: BatchRow {
+                    id: format!("row-{}", self.entries.len() + 1),
+                    name,
+                    phase: "waiting",
+                    message: String::new(),
+                    matched: None,
+                    job_id: None,
+                    retryable: false,
+                },
+            });
+        }
+        true
+    }
+
+    fn finish(&mut self, phase: &'static str, message: impl Into<String>, retryable: bool) {
+        if let Some(index) = self.active.take() {
+            let row = &mut self.entries[index].view;
+            row.phase = phase;
+            row.message = message.into();
+            row.retryable = retryable && row.job_id.is_none();
+        }
+        self.preview = None;
+    }
+
+    fn cancel(&mut self) {
+        self.finish("cancelled", "已取消", true);
+        for row in &mut self.entries {
+            if row.view.phase == "waiting" {
+                row.view.phase = "cancelled";
+                row.view.message = "已取消".into();
+                row.view.retryable = true;
+            }
+        }
+    }
+
+    fn matches_preview(&self, row: &str, generation: u64) -> bool {
+        self.active.is_some_and(|i| self.entries[i].view.id == row)
+            && self.preview.as_ref().is_some_and(|(g, _)| *g == generation)
+    }
+
+    fn skip(&mut self, row: &str, generation: u64) -> bool {
+        if !self.matches_preview(row, generation) {
+            return false;
+        }
+        self.finish("skipped", "已跳过", false);
+        true
+    }
+
+    fn retry(&mut self, row: &str, generation: u64) -> bool {
+        let Some(i) = self
+            .lookup(row, generation)
+            .filter(|i| self.entries[*i].view.retryable && self.entries[*i].view.job_id.is_none())
+        else {
+            return false;
+        };
+        self.entries[i].view.phase = "waiting";
+        self.entries[i].view.message.clear();
+        self.entries[i].view.retryable = false;
+        true
+    }
+
+    fn lookup(&self, row: &str, generation: u64) -> Option<usize> {
+        (generation == self.generation)
+            .then(|| self.entries.iter().position(|r| r.view.id == row))
+            .flatten()
+    }
+
+    fn record_job(&mut self, id: &str, reply: &Reply) {
+        for entry in &mut self.entries {
+            if entry.view.job_id.as_deref() != Some(id) {
+                continue;
+            }
+            let row = &mut entry.view;
+            row.retryable = false;
+            if let View::Job {
+                phase,
+                evidence,
+                archive,
+                notice,
+                next,
+                ..
+            } = &reply.view
+            {
+                row.phase = if *next == "complete" {
+                    "done"
+                } else if *phase == "done" {
+                    "needs_attention"
+                } else {
+                    phase
+                };
+                row.message = notice.unwrap_or(evidence).to_owned() + " · " + archive;
+            } else if let View::Note { text } = &reply.view {
+                row.phase = "needs_attention";
+                row.message = (*text).to_owned();
+            }
         }
     }
 }
@@ -116,185 +363,435 @@ impl Service {
         cancel: Arc<AtomicBool>,
         mut publish: impl FnMut(Reply),
     ) {
-        let mut preview: Option<Preview> = None;
-        let mut approval: Option<String> = None;
+        let mut batch = Batch::<Preview>::default();
+        let mut pairing: Option<PairFlight> = None;
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                preview = None;
+            if cancel.load(Ordering::Relaxed)
+                && (batch.active.is_some()
+                    || batch.entries.iter().any(|r| r.view.phase == "waiting"))
+            {
+                batch.cancel();
+                publish(batch.snapshot(false));
             }
-            if preview.as_ref().is_some_and(Preview::expired) {
-                preview = None;
+            if batch
+                .preview
+                .as_ref()
+                .is_some_and(|(_, preview)| preview.expired())
+            {
+                batch.finish("failed", "预览已过期，请重新核对。", true);
                 publish(Reply {
                     view: View::PreviewExpired,
                     authorize_url: None,
                     done: false,
                 });
+                self.advance(&mut batch, &cancel, &mut publish);
             }
             let req = match queue.recv_timeout(Duration::from_secs(1)) {
                 Ok(req) => req,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.poll_pairing(&mut pairing, &mut publish);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(flight) = pairing.take() {
+                        flight.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    }
+                    break;
+                }
             };
-            let reply = match req {
-                Request::PairStatus => match auth::binding(&self.site) {
-                    Ok(_) => Reply::authorization("设备已配对", None),
-                    Err(AuthError::NoCredential | AuthError::NoPairingIdentity) => {
-                        Reply::authorization("请配对设备", approval.clone())
-                    }
-                    Err(error) => auth_error(error),
-                },
-                Request::PairStart => {
-                    preview = None;
-                    match auth::start(self.site.clone()) {
-                        Ok(start) => {
-                            approval = Some(start.authorize_url().to_owned());
-                            Reply::authorization("在网页确认设备授权", approval.clone())
-                        }
-                        Err(error) => auth_error(error),
+            match req {
+                Request::Pick(paths) => {
+                    if !batch.append(paths) {
+                        publish(Reply::note("文件队列最多保留 512 项，请重新启动后继续。"));
+                    } else {
+                        self.advance(&mut batch, &cancel, &mut publish);
                     }
                 }
-                Request::PairPoll => match auth::poll(self.site.clone()) {
-                    Ok(PairingState::Authorized { .. }) => {
-                        approval = None;
-                        Reply::authorization("设备已配对", None)
-                    }
-                    Ok(PairingState::Pending { .. }) => {
-                        Reply::authorization("等待网页授权", approval.clone())
-                    }
-                    Ok(PairingState::Expired) => {
-                        approval = None;
-                        Reply::authorization("配对已过期，请重新配对", None)
-                    }
-                    Err(error) => auth_error(error),
-                },
-                Request::Preview(path) => {
-                    preview = None;
-                    match self.store().and_then(|store| {
-                        store
-                            .preview(&path, self.exporter.as_deref(), self.site.clone(), &cancel)
-                            .map_err(Into::into)
-                    }) {
-                        Ok(result) => {
-                            const DISPLAY_LIMIT: usize = 64;
-                            let summary = result.summary();
-                            let view = View::Preview {
-                                generation: 0,
-                                map: safe_text(&summary.map),
-                                score: summary.score,
-                                rows: summary
-                                    .choices
-                                    .iter()
-                                    .take(DISPLAY_LIMIT)
-                                    .map(|row| {
-                                        let event = safe_text(&row.event);
-                                        let date = row
-                                            .completed_at
-                                            .as_deref()
-                                            .map(safe_text)
-                                            .unwrap_or_default();
-                                        let teams =
-                                            if row.team_a.is_empty() || row.team_b.is_empty() {
-                                                row.map_id.clone()
-                                            } else {
-                                                format!(
-                                                    "{} vs {}",
-                                                    safe_text(&row.team_a),
-                                                    safe_text(&row.team_b)
-                                                )
-                                            };
-                                        let score = row
-                                            .score
-                                            .map_or(String::new(), |[a, b]| format!("  {a}:{b}"));
-                                        Row {
-                                            label: format!(
-                                                "{} · 图 {} {}{}  {} {}",
-                                                teams,
-                                                row.order,
-                                                safe_text(&row.map),
-                                                score,
-                                                event,
-                                                date
-                                            ),
-                                            enabled: row.available,
-                                        }
-                                    })
-                                    .collect(),
-                                selected: summary.choices.iter().take(DISPLAY_LIMIT).position(
-                                    |row| {
-                                        row.available
-                                            && Some(&row.map_id) == summary.selected.as_ref()
-                                    },
-                                ),
-                                truncated: summary.choices.len() > DISPLAY_LIMIT,
-                                conflicting_imports: summary.conflicting_imports,
-                            };
-                            preview = Some(result);
-                            Reply::done(view)
-                        }
-                        Err(error) => error.reply(),
+                Request::Skip { row, generation } => {
+                    if batch
+                        .preview
+                        .as_ref()
+                        .is_some_and(|(_, draft)| !draft.expired())
+                        && batch.skip(&row, generation)
+                    {
+                        self.advance(&mut batch, &cancel, &mut publish);
+                    } else {
+                        publish(batch.snapshot(false));
                     }
                 }
-                Request::Submit(index) => 'submit: {
-                    let Some(draft) = preview.take() else {
-                        break 'submit Reply::note("请重新选择文件并核对比赛。");
+                Request::Submit {
+                    index,
+                    row,
+                    generation,
+                } => {
+                    if !batch.matches_preview(&row, generation)
+                        || batch
+                            .preview
+                            .as_ref()
+                            .is_some_and(|(_, draft)| draft.expired())
+                    {
+                        publish(batch.snapshot(false));
+                        continue;
+                    }
+                    let Some((_, draft)) = batch.preview.take() else {
+                        continue;
                     };
-                    let Some(row) = draft.summary().choices.get(index).filter(|r| r.available)
+                    let Some(choice) = draft
+                        .summary()
+                        .choices
+                        .get(index)
+                        .filter(|r| r.available && index < 64)
                     else {
-                        break 'submit Reply::note("请先选择可提交的比赛地图。");
+                        batch.preview = Some((generation, draft));
+                        publish(batch.snapshot(false));
+                        continue;
                     };
-                    let map_id = row.map_id.clone();
-                    let store = match self.store() {
-                        Ok(store) => store,
-                        Err(error) => break 'submit error.reply(),
-                    };
-                    match draft.prepare(&store, self.site.clone(), &map_id, &cancel) {
-                        Ok(LivePreparation::Prepared(job)) => {
-                            let action = if job.manifest().existing_import.is_some() {
-                                Action::SubmitPreparedArchive
-                            } else {
-                                Action::Submit
-                            };
-                            self.execute(&store, job.id(), action, &cancel)
-                        }
-                        Ok(LivePreparation::Existing { synced, .. }) => Reply::note(if synced {
-                            "统计已同步，完整数据包已归档。"
-                        } else {
-                            "网站已收到，统计待审核。完整数据包已归档。"
-                        }),
-                        Ok(LivePreparation::Review(reason)) => Reply::note(match reason {
-                            PreparationReview::CurrentTargetChanged => {
-                                "比赛地图或版本已变化，请重新选择文件核对。"
-                            }
-                            PreparationReview::CurrentImportUnknown => "网站导入状态需要人工核对。",
-                            PreparationReview::ArchiveStatusUnknown => {
-                                "网站未返回归档状态，请先在网站核对。"
-                            }
-                            PreparationReview::ArchivePreconditionUnsupported => {
-                                "该站点暂未支持安全补传。"
-                            }
-                        }),
-                        Err(error) => Error::from(error).reply(),
+                    let map_id = choice.map_id.clone();
+                    let active = batch.active.expect("matched active row");
+                    batch.entries[active].view.phase = "uploading";
+                    batch.entries[active].view.matched = Some(safe_text(&format!(
+                        "{} vs {} · {}",
+                        choice.team_a, choice.team_b, choice.map
+                    )));
+                    publish(batch.snapshot(true));
+                    self.submit_row(&mut batch, draft, &map_id, &cancel);
+                    self.advance(&mut batch, &cancel, &mut publish);
+                }
+                Request::CancelBatch => {
+                    batch.cancel();
+                    publish(batch.snapshot(false));
+                }
+                Request::RetryBatch { row, generation } => {
+                    if batch.retry(&row, generation) {
+                        self.advance(&mut batch, &cancel, &mut publish);
+                    } else {
+                        publish(batch.snapshot(false));
                     }
                 }
-                Request::Jobs => {
-                    preview = None;
+                Request::InspectBatch { row, generation } => {
+                    if let Some(id) = batch
+                        .lookup(&row, generation)
+                        .and_then(|i| batch.entries[i].view.job_id.clone())
+                    {
+                        let reply = self.inspect(&id);
+                        batch.record_job(&id, &reply);
+                        publish(batch.snapshot(true));
+                        publish(reply);
+                    } else {
+                        publish(batch.snapshot(false));
+                    }
+                }
+                Request::Execute { id, action } => {
+                    let reply = match self.store() {
+                        Ok(store) => self.execute(&store, &id, action, &cancel),
+                        Err(error) => error.reply(),
+                    };
+                    batch.record_job(&id, &reply);
+                    if cancel.load(Ordering::Relaxed) {
+                        batch.cancel();
+                    }
+                    publish(batch.snapshot(true));
+                    publish(reply);
+                }
+                Request::Inspect(id) => publish(self.inspect(&id)),
+                Request::Jobs => publish(
                     match self.store().and_then(|store| {
                         store
                             .recent_for_site(&self.site)
                             .map_err(StateError::Job)
                             .map_err(Into::into)
                     }) {
-                        Ok(rows) => Reply::done(View::Jobs { rows }),
+                        Ok(rows) => Reply::done(View::Jobs {
+                            generation: 0,
+                            rows,
+                        }),
                         Err(error) => error.reply(),
+                    },
+                ),
+                Request::PairStatus => publish(match auth::binding(&self.site) {
+                    Ok(_) => Reply::authorization("设备已配对", true, 0, None, false, false),
+                    Err(AuthError::NoCredential | AuthError::NoPairingIdentity) => {
+                        Reply::authorization("请先配对设备", false, 0, None, false, false)
+                    }
+                    Err(error) => auth_error(error),
+                }),
+                Request::PairStart { generation, permit } => {
+                    batch.cancel();
+                    publish(batch.snapshot(true));
+                    if let Some(old) = pairing.take() {
+                        old.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, old.started.pairing_id());
+                    }
+                    match auth::start(self.site.clone()) {
+                        Ok(started) => {
+                            let deadline = pairing_deadline(started.expires_at());
+                            pairing = Some(PairFlight {
+                                generation,
+                                started,
+                                permit,
+                                deadline,
+                                next: Instant::now(),
+                            });
+                            if pairing.as_ref().is_some_and(|flight| {
+                                flight.permit.is_active() && flight.deadline > Instant::now()
+                            }) {
+                                publish(Reply::authorization(
+                                    "请在浏览器登录 RivalHub 并确认授权，此窗口会自动继续。",
+                                    false,
+                                    generation,
+                                    pairing.as_ref(),
+                                    false,
+                                    true,
+                                ));
+                            } else {
+                                self.poll_pairing(&mut pairing, &mut publish);
+                            }
+                        }
+                        Err(error) => publish(Reply::authorization(
+                            auth_message(error),
+                            auth::binding(&self.site).is_ok(),
+                            generation,
+                            None,
+                            !permit.is_active(),
+                            false,
+                        )),
                     }
                 }
-                Request::Inspect(id) => self.inspect(&id),
-                Request::Execute { id, action } => match self.store() {
-                    Ok(store) => self.execute(&store, &id, action, &cancel),
-                    Err(error) => error.reply(),
+                Request::PairCancel { generation } => {
+                    if pairing
+                        .as_ref()
+                        .is_some_and(|flight| flight.generation == generation)
+                    {
+                        let flight = pairing.take().expect("matching active pairing");
+                        flight.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    }
+                    // Even if polling completed just before this command, report the
+                    // actual credential state rather than claiming it was undone.
+                    publish(Reply::authorization(
+                        "已取消等待。",
+                        auth::binding(&self.site).is_ok(),
+                        generation,
+                        None,
+                        true,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn poll_pairing(&self, pairing: &mut Option<PairFlight>, publish: &mut impl FnMut(Reply)) {
+        let Some(flight) = pairing.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let cancelled = !flight.permit.is_active();
+        if cancelled || now >= flight.deadline {
+            let Some(flight) = pairing.take() else { return };
+            let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+            publish(Reply::authorization(
+                if cancelled {
+                    "已取消等待。"
+                } else {
+                    "授权已过期，请重新配对。"
                 },
+                auth::binding(&self.site).is_ok(),
+                flight.generation,
+                None,
+                cancelled,
+                false,
+            ));
+            return;
+        }
+        if now < flight.next {
+            return;
+        }
+        match auth::poll_for(
+            self.site.clone(),
+            flight.started.pairing_id(),
+            &flight.permit,
+        ) {
+            Ok(PairingState::Pending { expires_at }) => {
+                flight.deadline = flight.deadline.min(pairing_deadline(&expires_at));
+                flight.next = Instant::now() + Duration::from_secs(1);
+            }
+            Err(error) if error.retryable() && flight.permit.is_active() => {
+                let delay = error.retry_after().unwrap_or(1).clamp(1, 600);
+                flight.next = Instant::now() + Duration::from_secs(delay.into());
+                publish(Reply::authorization(
+                    "正在重试授权连接，请在浏览器确认。",
+                    false,
+                    flight.generation,
+                    Some(flight),
+                    false,
+                    false,
+                ));
+            }
+            result => {
+                let flight = pairing.take().expect("active pairing");
+                let cancelled = !flight.permit.is_active()
+                    || matches!(result, Err(AuthError::PairingCancelled));
+                let (status, connected) = if cancelled {
+                    let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    ("已取消等待。", auth::binding(&self.site).is_ok())
+                } else {
+                    match result {
+                        Ok(PairingState::Authorized {
+                            active_pairing_id: Some(_),
+                        }) => ("设备已配对", true),
+                        Ok(PairingState::Authorized { .. }) => {
+                            ("站点未提供配对身份，请重新配对。", false)
+                        }
+                        Ok(PairingState::Expired) => (
+                            "授权已过期，请重新配对。",
+                            auth::binding(&self.site).is_ok(),
+                        ),
+                        Err(error) => {
+                            let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                            (auth_message(error), auth::binding(&self.site).is_ok())
+                        }
+                        Ok(PairingState::Pending { .. }) => unreachable!("pending handled above"),
+                    }
+                };
+                publish(Reply::authorization(
+                    status,
+                    connected,
+                    flight.generation,
+                    None,
+                    cancelled,
+                    false,
+                ));
+            }
+        }
+    }
+
+    /// Only one source is parsed at a time, and a selectable preview is always
+    /// paused for an explicit user choice (even if a unique target exists).
+    fn advance(&self, batch: &mut Batch, cancel: &AtomicBool, publish: &mut impl FnMut(Reply)) {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                batch.cancel();
+                publish(batch.snapshot(false));
+                return;
+            }
+            if batch.active.is_some() {
+                publish(batch.snapshot(false));
+                return;
+            }
+            let Some(index) = batch.entries.iter().position(|r| r.view.phase == "waiting") else {
+                publish(batch.snapshot(false));
+                return;
             };
-            publish(reply);
+            batch.active = Some(index);
+            batch.entries[index].view.phase = "parsing";
+            batch.entries[index].view.message = "正在匹配比赛".into();
+            publish(batch.snapshot(true));
+            let path = batch.entries[index].path.clone();
+            match self.store().and_then(|store| {
+                store
+                    .preview(&path, self.exporter.as_deref(), self.site.clone(), cancel)
+                    .map_err(Into::into)
+            }) {
+                Ok(draft) if !cancel.load(Ordering::Relaxed) => {
+                    batch.entries[index].view.phase = "selecting";
+                    batch.entries[index].view.message = "请选择比赛地图".into();
+                    publish(batch.snapshot(true));
+                    let generation = batch.generation;
+                    let row = &batch.entries[index].view;
+                    let view = preview_view(&draft, generation, row.id.clone(), row.name.clone());
+                    batch.preview = Some((generation, draft));
+                    publish(Reply::done(view));
+                    return;
+                }
+                Ok(_) => {
+                    batch.cancel();
+                    publish(batch.snapshot(false));
+                    return;
+                }
+                Err(error) => {
+                    let reply = error.reply();
+                    let View::Note { text } = reply.view else {
+                        unreachable!()
+                    };
+                    batch.finish(
+                        if cancel.load(Ordering::Relaxed) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
+                        text,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn submit_row(&self, batch: &mut Batch, draft: Preview, map_id: &str, cancel: &AtomicBool) {
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(error) => {
+                let View::Note { text } = error.reply().view else {
+                    unreachable!()
+                };
+                batch.finish("failed", text, false);
+                return;
+            }
+        };
+        match draft.prepare(&store, self.site.clone(), map_id, cancel) {
+            Ok(LivePreparation::Prepared(job)) => {
+                let id = job.id().to_owned();
+                let action = if job.manifest().existing_import.is_some() {
+                    Action::SubmitPreparedArchive
+                } else {
+                    Action::Submit
+                };
+                // Persist and bind the exact job ID before any website mutation.
+                // A failure hereafter can only be inspected/resumed by that ID.
+                let index = batch.active.take().expect("active submission row");
+                batch.entries[index].view.job_id = Some(id.clone());
+                let result = self.execute(&store, &id, action, cancel);
+                batch.record_job(&id, &result);
+            }
+            Ok(LivePreparation::Existing { synced, .. }) => batch.finish(
+                if synced { "done" } else { "needs_attention" },
+                if synced {
+                    "统计已同步，数据包已归档。"
+                } else {
+                    "网站已收到统计，待审核。数据包已归档。"
+                },
+                false,
+            ),
+            Ok(LivePreparation::Review(reason)) => batch.finish(
+                "needs_attention",
+                match reason {
+                    PreparationReview::CurrentTargetChanged => "目标地图或版本已变化，请重新核对。",
+                    PreparationReview::CurrentImportUnknown => "网站当前状态需要人工核对。",
+                    PreparationReview::ArchiveStatusUnknown => {
+                        "网站未返回归档状态，请先到网站核对。"
+                    }
+                    PreparationReview::ArchivePreconditionUnsupported => "网站当前未支持安全归档。",
+                },
+                false,
+            ),
+            Err(error) => {
+                let View::Note { text } = Error::from(error).reply().view else {
+                    unreachable!()
+                };
+                // No automatic retry after a confirmed candidate; local job
+                // publication could have succeeded even if its reply failed.
+                batch.finish(
+                    if cancel.load(Ordering::Relaxed) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
+                    text,
+                    false,
+                );
+            }
         }
     }
 
@@ -326,6 +823,61 @@ impl Service {
                 }
             }
         }
+    }
+}
+
+fn preview_view(result: &Preview, generation: u64, row_id: String, file: String) -> View {
+    const DISPLAY_LIMIT: usize = 64;
+    let summary = result.summary();
+    View::Preview {
+        generation,
+        row_id,
+        file,
+        map: safe_text(&summary.map),
+        score: summary.score,
+        rows: summary
+            .choices
+            .iter()
+            .take(DISPLAY_LIMIT)
+            .map(|row| {
+                let event = safe_text(&row.event);
+                let date = row
+                    .completed_at
+                    .as_deref()
+                    .map(safe_text)
+                    .unwrap_or_default();
+                let teams = if row.team_a.is_empty() || row.team_b.is_empty() {
+                    safe_text(&row.map_id)
+                } else {
+                    format!("{} vs {}", safe_text(&row.team_a), safe_text(&row.team_b))
+                };
+                let score = row
+                    .score
+                    .map_or(String::new(), |[a, b]| format!(" {a}:{b}"));
+                let detail = format!(
+                    "图 {} {}{} · {}",
+                    row.order,
+                    safe_text(&row.map),
+                    score,
+                    event
+                );
+                Row {
+                    label: format!("{teams} · {detail} {date}"),
+                    teams,
+                    detail,
+                    date,
+                    map_id: safe_text(&row.map_id),
+                    enabled: row.available,
+                }
+            })
+            .collect(),
+        selected: summary
+            .choices
+            .iter()
+            .take(DISPLAY_LIMIT)
+            .position(|row| row.available && Some(&row.map_id) == summary.selected.as_ref()),
+        truncated: summary.choices.len() > DISPLAY_LIMIT,
+        conflicting_imports: summary.conflicting_imports,
     }
 }
 
@@ -409,6 +961,26 @@ fn job_view(state: &JobState) -> Reply {
     Reply::done(View::Job {
         id: state.job_id.clone(),
         generation: 0,
+        phase: match &state.evidence {
+            EvidenceProgress::Received {
+                current: CurrentEvidence::Synced,
+                ..
+            }
+            | EvidenceProgress::Observed {
+                current: CurrentEvidence::Synced,
+                ..
+            } if state.next_action() == "complete" => "done",
+            EvidenceProgress::AwaitingReceipt { .. }
+            | EvidenceProgress::Received {
+                current: CurrentEvidence::Unconfirmed,
+                ..
+            }
+            | EvidenceProgress::Observed {
+                current: CurrentEvidence::Unconfirmed,
+                ..
+            } => "unconfirmed",
+            _ => "needs_attention",
+        },
         evidence,
         archive,
         next: state.next_action(),
@@ -491,6 +1063,114 @@ mod tests {
     use super::*;
     use rivalhub_uploader::job::state::STATE_SCHEMA;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn serial_queue_stale_skip_retry_and_durable_binding() {
+        let mut batch = Batch::<()>::default();
+        assert!(batch.append(vec![
+            PathBuf::from("private/a.zip"),
+            PathBuf::from("private/b.dem")
+        ]));
+        batch.active = Some(0);
+        batch.entries[0].view.phase = "selecting";
+        let first_snapshot = batch.snapshot(true);
+        let first_generation = batch.generation;
+        batch.preview = Some((first_generation, ()));
+        let first_id = batch.entries[0].view.id.clone();
+        assert!(batch.matches_preview(&first_id, first_generation));
+        assert!(batch.skip(&first_id, first_generation));
+        batch.active = Some(1);
+        batch.entries[1].view.phase = "selecting";
+        let _ = batch.snapshot(true);
+        let second_generation = batch.generation;
+        batch.preview = Some((second_generation, ()));
+        let second_id = batch.entries[1].view.id.clone();
+        assert!(!batch.matches_preview(&first_id, first_generation));
+        assert!(!batch.matches_preview(&second_id, first_generation));
+        assert!(!batch.matches_preview(&first_id, second_generation));
+        assert!(batch.matches_preview(&second_id, second_generation));
+        assert!(!batch.skip(&first_id, first_generation));
+        assert!(!batch.skip(&second_id, first_generation));
+        assert!(batch.lookup(&second_id, first_generation).is_none());
+
+        let serialized = serde_json::to_string(&first_snapshot.view).unwrap();
+        assert!(!serialized.contains("private/"));
+        assert!(!serialized.contains("private\\\\"));
+        assert!(serialized.contains("a.zip"));
+        batch.entries[1].view.job_id = Some("a".repeat(64));
+        batch.finish("failed", "post interrupted", true);
+        assert!(!batch.entries[1].view.retryable);
+        assert!(!batch.retry(&second_id, second_generation));
+        assert_eq!(batch.entries[0].view.phase, "skipped");
+        assert!(batch.append(vec![PathBuf::from("private/c.zip")]));
+        batch.cancel();
+        assert_eq!(batch.entries[2].view.phase, "cancelled");
+        assert!(batch.entries[2].view.retryable);
+        assert_eq!(
+            batch.entries[1].view.job_id.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn worker_processes_failures_serially_and_cancels_unstarted_rows() {
+        // A nonexistent job root fails before the service reads credentials or
+        // opens the network. Exercise the same native advance loop and publish
+        // snapshots as a real picker operation, with deterministic cancellation.
+        let temp = tempfile::tempdir().unwrap();
+        let service = Service {
+            site: Site::parse("http://127.0.0.1:9").unwrap(),
+            root: temp.path().join("missing"),
+            exporter: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let paths = vec![
+            temp.path().join("first.zip"),
+            temp.path().join("second.dem"),
+        ];
+        let mut batch = Batch::<Preview>::default();
+        assert!(batch.append(paths.clone()));
+        let mut active_rows = Vec::new();
+        service.advance(&mut batch, &cancel, &mut |reply| {
+            if let View::Batch {
+                active: Some(id),
+                busy: true,
+                ..
+            } = reply.view
+            {
+                active_rows.push(id);
+            }
+        });
+        assert_eq!(active_rows, ["row-1", "row-2"]);
+        assert!(
+            batch
+                .entries
+                .iter()
+                .all(|r| r.view.phase == "failed" && r.view.retryable && r.view.job_id.is_none())
+        );
+        let mut batch = Batch::<Preview>::default();
+        assert!(batch.append(paths));
+        let mut active_rows = Vec::new();
+        service.advance(&mut batch, &cancel, &mut |reply| {
+            if let View::Batch {
+                active: Some(id),
+                busy: true,
+                ..
+            } = reply.view
+            {
+                active_rows.push(id);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(active_rows, ["row-1"]);
+        assert!(
+            batch
+                .entries
+                .iter()
+                .all(|r| r.view.phase == "cancelled" && r.view.retryable)
+        );
+        assert!(batch.active.is_none() && batch.preview.is_none());
+    }
 
     #[test]
     fn desktop_recovery_keeps_its_action_when_the_site_is_temporarily_unreachable() {
