@@ -117,7 +117,9 @@ rivalhub-uploader cleanup-preview .pending-ID --job-root JOBS --apply --json
 身份。所有权记录和系统租约使用暂存目录旁的 `.pending-ID.preview-owner.json`
 小文件，不占用正在确认的目录句柄。ZIP 和记录至少 10 分钟未写入、系统租约
 已释放时，才允许回收 ZIP 的内容。保留最小所有权记录和空 ZIP，重复执行
-不会再次计入回收字节；正常确认或取消也保留这份非敏感的小记录。报告区分
+不会再次计入回收字节；正常确认或取消也保留这份非敏感的小记录（每份不超过
+512 字节，不含原始文件名、请求或凭据）。后续可独立验证并限制记录清理范围，
+本候选不因清理记录失败而影响确认或取消。报告区分
 `active`、`within_retention`、`eligible`、`reclaimed` 和 `preserved`。
 
 未标记的旧目录、导出或分析中断而尚未建立所有权的目录、命令行准备和已有

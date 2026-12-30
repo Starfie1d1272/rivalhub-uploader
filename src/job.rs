@@ -138,9 +138,10 @@ pub struct JobStore {
 }
 
 pub struct PreparedMap {
-    // Sidecar lease lives outside the directory so it does not block rename.
-    preview_lease: Option<File>,
+    // Fields drop in declaration order: cancel/expiry must finish deleting
+    // the private stage before releasing its external sidecar lease.
     directory: tempfile::TempDir,
+    preview_lease: Option<File>,
     session: AnalysisSession,
 }
 
