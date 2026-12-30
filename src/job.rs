@@ -137,9 +137,19 @@ impl JobStore {
                 return Err(JobError::InvalidRoot);
             }
         }
-        Ok(Self {
-            root: root.canonicalize().map_err(|_| JobError::InvalidRoot)?,
-        })
+        let root = root.canonicalize().map_err(|_| JobError::InvalidRoot)?;
+        #[cfg(windows)]
+        {
+            // Per-user application state, not an arbitrary shared directory.
+            let local = std::env::var_os("LOCALAPPDATA").ok_or(JobError::InvalidRoot)?;
+            let local = PathBuf::from(local)
+                .canonicalize()
+                .map_err(|_| JobError::InvalidRoot)?;
+            if root == local || !root.starts_with(&local) {
+                return Err(JobError::InvalidRoot);
+            }
+        }
+        Ok(Self { root })
     }
 
     pub fn prepare_zip(&self, path: &Path) -> Result<PreparedMap, JobError> {
@@ -244,7 +254,7 @@ impl JobStore {
         let final_path = self.root.join(&id);
         // Valid persisted jobs are nonempty directories. Never replace one.
         // A concurrent identical complete job can be reused after verification.
-        if final_path.exists() {
+        if fs::symlink_metadata(&final_path).is_ok() {
             return self.resume(&id);
         }
         match fs::rename(directory.path(), &final_path) {
@@ -257,22 +267,26 @@ impl JobStore {
                     archive: final_path.join("map.zip"),
                 })
             }
-            Err(_) if final_path.exists() => self.resume(&id),
+            Err(_) if fs::symlink_metadata(&final_path).is_ok() => self.resume(&id),
             Err(_) => Err(JobError::Storage),
         }
     }
 
     pub fn resume_for(&self, id: &str, binding: &JobBinding) -> Result<PreparedJob, JobError> {
-        let job = self.resume(id)?;
-        if &job.manifest.binding != binding {
-            return Err(JobError::InvalidBinding);
-        }
-        Ok(job)
+        self.resume_checked(id, Some(binding))
     }
 
     /// Reopen without exporter, DAK reanalysis, credentials or website writes.
     /// Does not promote or delete interrupted staging directories.
     pub fn resume(&self, id: &str) -> Result<PreparedJob, JobError> {
+        self.resume_checked(id, None)
+    }
+
+    fn resume_checked(
+        &self,
+        id: &str,
+        expected: Option<&JobBinding>,
+    ) -> Result<PreparedJob, JobError> {
         if !valid_digest(id) {
             return Err(JobError::InvalidId);
         }
@@ -302,8 +316,12 @@ impl JobStore {
         {
             return Err(JobError::Integrity);
         }
+        if expected.is_some_and(|binding| binding != &manifest.binding) {
+            return Err(JobError::InvalidBinding);
+        }
         let body = read_private(&directory.join("request.json"), MAX_REQUEST_BYTES)?;
-        let (target, source, canonical) = validate_request(&body)?;
+        let (target, source, canonical) =
+            validate_request(&body).map_err(|_| JobError::Integrity)?;
         if target.match_map_id != manifest.match_map_id
             || target.evidence_revision != manifest.evidence_revision
             || source.demo != manifest.demo_sha256
@@ -470,4 +488,111 @@ fn validate_request(body: &[u8]) -> Result<(Target, RequestSource, PreparedReque
         return Err(JobError::Integrity);
     }
     Ok((target, source, request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    #[ignore = "uses the pinned public fixture; the request is a storage-layer test vector"]
+    fn committed_job_reopens_and_detects_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = JobStore::open(root.path()).unwrap();
+        let path = PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+        let map = store.prepare_zip(&path).unwrap();
+        let AnalysisResult::Ok { report, .. } = map.session().result() else {
+            panic!("expected full map")
+        };
+        let source = report.provenance.as_ref().unwrap();
+        let catalog: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/directory-v1.json")).unwrap();
+        let target: Target =
+            serde_json::from_value(catalog["events"][0]["series"][0]["maps"][0]["target"].clone())
+                .unwrap();
+        let artifact = json!({
+            "contract":{"contractVersion":"rivalhub-demo-evidence/1","semanticProfile":"dak-stable/3"},
+            "target":target,
+            "source":{"demoSha256":source.declared_demo_sha256,"sourceSchemaVersion":source.schema_version,
+                      "exporterVersion":format!("cs2df/{}",source.exporter_version)}
+        });
+        let binding = JobBinding {
+            site_origin: "https://example.invalid".into(),
+            pairing_id: "11111111-1111-4111-8111-111111111111".into(),
+        };
+        let frozen = prepare_request(&target, &artifact).unwrap();
+        let body = frozen.body.clone();
+        let duplicate_map = store.prepare_zip(&path).unwrap();
+        let duplicate_request = prepare_request(&target, &artifact).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (job, duplicate) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                store.commit(map, binding.clone(), frozen).unwrap()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                store
+                    .commit(duplicate_map, binding.clone(), duplicate_request)
+                    .unwrap()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(job.id(), duplicate.id());
+        let id = job.id().to_owned();
+        let archive_sha = job.manifest().archive_sha256.clone();
+        assert_eq!(
+            archive_sha,
+            "f08227f253fab13466e6f91c83cda5f7578d7313c7936519d6111b6767ae49be"
+        );
+        // A fresh process/store has no original analysis session.
+        drop(store);
+        let reopened = JobStore::open(root.path()).unwrap();
+        let restored = reopened.resume_for(&id, &binding).unwrap();
+        assert_eq!(restored.request_body(), body);
+        assert_eq!(restored.manifest(), job.manifest());
+        let other = JobBinding {
+            pairing_id: "22222222-2222-4222-8222-222222222222".into(),
+            ..binding.clone()
+        };
+        assert!(matches!(
+            reopened.resume_for(&id, &other),
+            Err(JobError::InvalidBinding)
+        ));
+
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let archive = restored.archive_path();
+        let original = fs::read(archive).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(archive)
+            .unwrap()
+            .write_all(b"extra")
+            .unwrap();
+        assert!(matches!(reopened.resume(&id), Err(JobError::Integrity)));
+        fs::write(archive, original).unwrap();
+        let request_path = archive.with_file_name("request.json");
+        fs::write(&request_path, b"{}").unwrap();
+        assert!(reopened.resume(&id).is_err());
+        fs::write(&request_path, &body).unwrap();
+        assert_eq!(reopened.resume(&id).unwrap().request_body(), body);
+        let record_path = archive.with_file_name("job.json");
+        let mut record = fs::read(&record_path).unwrap();
+        record.push(b' ');
+        fs::write(&record_path, record).unwrap();
+        assert!(matches!(reopened.resume(&id), Err(JobError::Integrity)));
+
+        // No unfinished stage can be mistaken for a resumable job.
+        let pending = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempdir_in(root.path())
+            .unwrap();
+        let pending_name = pending.path().file_name().unwrap().to_str().unwrap();
+        assert!(matches!(
+            reopened.resume(pending_name),
+            Err(JobError::InvalidId)
+        ));
+    }
 }
