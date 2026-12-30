@@ -138,7 +138,7 @@ window.addEventListener("DOMContentLoaded", () => {
       el("connected").hidden = el("repair").hidden = el("site-open").hidden = !connected;
       el("connect-form").hidden = connected;
       text("pair", data.status);
-      el("pair").hidden = connected || data.status === "请配对设备";
+      el("pair").hidden = connected || (!data.can_open && ["请配对设备","请先配对设备"].includes(data.status));
       el("start").hidden = data.can_open;
       el("open").hidden = !data.can_open;
       el("poll").hidden = !data.can_open;

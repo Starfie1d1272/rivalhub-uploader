@@ -38,6 +38,8 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
     createElement: tag => new Control(tag),
     querySelectorAll: () => { el("site-open").dataset.action = "open_site"; return [el("site-open")]; },
   }});
+  window.ui.render({kind:"pair", connected:false, status:"请先配对设备", can_open:false});
+  assert.equal(el("pair").hidden,true);
   window.ui.render({kind:"pair", connected:true, status:"设备已配对", can_open:false});
   assert.equal(el("connection-status").textContent, "已连接 RivalHub");
   el("site-open").events.click();
