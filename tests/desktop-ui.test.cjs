@@ -47,6 +47,9 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
   window.ui.render(pending);
   assert.equal(el("task-rows").children.length, 2);
   assert.equal(el("pick").disabled, true);
+  window.ui.render({...pending,busy:true});
+  assert.equal(el("cancel").disabled,false);
+  window.ui.render(pending);
 
   const preview = (map, generation) => ({
     kind:"preview", file:one.name, map, generation, score:[13,10], selected:null,

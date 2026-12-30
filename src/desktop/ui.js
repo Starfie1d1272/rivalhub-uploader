@@ -117,7 +117,10 @@ window.addEventListener("DOMContentLoaded", () => {
     if (data.kind === "batch") {
       batch = data;
       history = null;
-      if (typeof data.busy === "boolean") busy = data.busy;
+      if (typeof data.busy === "boolean") {
+        busy = data.busy;
+        cancellable = busy && activeBatch();
+      }
       renderTable();
       return;
     }
