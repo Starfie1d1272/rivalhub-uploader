@@ -246,7 +246,10 @@ fn plan_a_real_public_map_against_an_offline_directory() {
     #[cfg(windows)]
     let jobs = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
     #[cfg(not(windows))]
-    let jobs = tempfile::tempdir().unwrap();
+    let jobs = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let job_input = dir.0.join("job input.zip");
     fs::copy(&zip, &job_input).unwrap();
     let result = cli(

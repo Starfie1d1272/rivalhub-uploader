@@ -556,7 +556,10 @@ mod tests {
         #[cfg(windows)]
         return tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
         #[cfg(not(windows))]
-        tempfile::tempdir().unwrap()
+        tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap()
     }
     fn binding() -> JobBinding {
         JobBinding {
