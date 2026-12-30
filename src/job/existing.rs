@@ -144,9 +144,9 @@ impl JobStore {
             site_origin: client.binding().origin.clone(),
             pairing_id: client.binding().pairing_id.clone(),
         };
+        self.check_claim(&binding.site_origin, &target.match_map_id, None)?;
         let job = match (import_id, demo_sha256, demo_status) {
             (None, None, "finished_pending_demo") => {
-                self.check_claim(&binding.site_origin, &target.match_map_id, None)?;
                 let map = if let Some(program) = program {
                     self.prepare_dem_cancellable(source, program, cancelled)?
                 } else {
@@ -190,7 +190,6 @@ impl JobStore {
                     }
                     Some(false) => {}
                 }
-                self.check_claim(&binding.site_origin, &target.match_map_id, None)?;
                 let existing = ExistingImport {
                     target: target.clone(),
                     import_id: import_id.into(),

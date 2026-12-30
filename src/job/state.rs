@@ -683,7 +683,54 @@ impl JobStore {
         }
         let origin = &binding.site_origin;
         let map_id = locked.job.manifest.match_map_id.clone();
-        self.check_claim(origin, &map_id, Some(&locked.job.id))?;
+        let claim_needed = matches!(
+            &locked.state.evidence,
+            EvidenceProgress::Prepared
+                | EvidenceProgress::AwaitingReceipt { .. }
+                | EvidenceProgress::Rejected { .. }
+                | EvidenceProgress::Received {
+                    current: CurrentEvidence::Unconfirmed | CurrentEvidence::Changed,
+                    ..
+                }
+        );
+        let never_sent = matches!(&locked.state.evidence, EvidenceProgress::Prepared);
+        let prior_uncertain = matches!(
+            &locked.state.evidence,
+            EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. }
+        );
+        // Own the map before reading the directory. Taking ownership after
+        // the read could let a resumed job send based on a stale empty map.
+        let new_claim = if claim_needed {
+            self.claim_evidence(origin, &map_id, &locked.job.id)?
+        } else {
+            self.check_claim(origin, &map_id, Some(&locked.job.id))?;
+            false
+        };
+        let result = self.advance_locked(locked, client, action, binding, stopped, check_binding);
+        if (new_claim || never_sent)
+            && !prior_uncertain
+            && !matches!(
+                locked.state.evidence,
+                EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. }
+            )
+            && !matches!(result, Err(StateError::Integrity | StateError::Storage))
+        {
+            self.release_claim(origin, &map_id, &locked.job.id)?;
+        }
+        result
+    }
+
+    fn advance_locked(
+        &self,
+        locked: &mut LockedJob,
+        client: &AuthorizedTransport,
+        action: Action,
+        binding: &JobBinding,
+        stopped: impl Fn() -> bool,
+        check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        let origin = &binding.site_origin;
+        let map_id = locked.job.manifest.match_map_id.clone();
         if locked.state.interrupted {
             locked.state.interrupted = false;
             locked.save()?;
@@ -768,7 +815,6 @@ impl JobStore {
                 &locked.state.evidence,
                 EvidenceProgress::AwaitingReceipt { .. }
             );
-            let new_claim = self.claim_evidence(origin, &map_id, &locked.job.id)?;
             let attempts = attempts + 1;
             let prior = std::mem::replace(
                 &mut locked.state.evidence,
@@ -781,9 +827,6 @@ impl JobStore {
             if stopped() {
                 locked.state.evidence = prior;
                 locked.save()?;
-                if new_claim && attempts == 1 {
-                    self.release_claim(origin, &map_id, &locked.job.id)?;
-                }
                 return Ok(());
             }
             match client.post_evidence(request) {
@@ -823,11 +866,6 @@ impl JobStore {
                         EvidenceProgress::Rejected { attempts, failure }
                     };
                     locked.save()?;
-                    if attempts == 1
-                        && matches!(locked.state.evidence, EvidenceProgress::Rejected { .. })
-                    {
-                        self.release_claim(origin, &map_id, &locked.job.id)?;
-                    }
                     return Ok(());
                 }
             }

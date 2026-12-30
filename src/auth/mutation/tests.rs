@@ -685,11 +685,12 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
         fs::File,
         io::{self, Write},
         path::Path,
-        sync::{OnceLock, atomic::AtomicBool},
+        sync::{Barrier, OnceLock, atomic::AtomicBool},
     };
 
     const OTHER: &str = "10000000-0000-4000-8000-000000000011";
     const OTHER_RAW: &str = "synthetic independently archived Demo";
+    static READ_GATE: OnceLock<(Barrier, Barrier)> = OnceLock::new();
     static CLAIM_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
     static OBSERVATION: OnceLock<(Value, String, String)> = OnceLock::new();
 
@@ -734,20 +735,40 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
         }
         value
     }
+    fn current(r: Request, has_archive: bool) -> Value {
+        let mut value = pending(r, false);
+        let (_, demo, _) = OBSERVATION.get().unwrap();
+        let map = &mut value["events"][0]["series"][0]["maps"][0];
+        map["demoSha256"] = json!(demo);
+        map["importId"] = json!(IMPORT);
+        map["demoStatus"] = json!("synced");
+        if has_archive {
+            map["hasArchive"] = json!(true);
+        }
+        value
+    }
     fn assert_original(r: &Request) {
         let (_, _, key) = OBSERVATION.get().unwrap();
         assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
         assert_eq!(r.headers["idempotency-key"], *key);
     }
 
+    READ_GATE.set((Barrier::new(2), Barrier::new(2))).unwrap();
     let (site, worker) = site_server(vec![
-        |_, r| (200, "", pending(r, false)),
+        |_, r| {
+            let value = pending(r, false);
+            let (entered, release) = READ_GATE.get().unwrap();
+            entered.wait();
+            release.wait();
+            (200, "", value)
+        },
         |_, r| {
             assert_original(&r);
             // The body was transmitted; the origin cannot yet establish that it committed.
             (503, "", json!({}))
         },
         |_, r| (200, "", pending(r, false)),
+        |_, r| (200, "", current(r, true)),
         |_, r| (200, "", pending(r, true)),
         |_, r| (200, "", pending(r, false)),
         |_, r| {
@@ -764,16 +785,8 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
                 "demoSha256":demo,"issues":[]}),
             )
         },
-        |_, r| {
-            let mut value = pending(r, false);
-            let (_, demo, _) = OBSERVATION.get().unwrap();
-            let map = &mut value["events"][0]["series"][0]["maps"][0];
-            map["demoSha256"] = json!(demo);
-            map["importId"] = json!(IMPORT);
-            map["demoStatus"] = json!("synced");
-            // No archive status is available; no PUT may be made.
-            (200, "", value)
-        },
+        |_, r| (200, "", current(r, false)),
+        |_, r| (200, "", current(r, true)),
     ]);
     let client = bound(site.clone());
     let root = test_root();
@@ -832,7 +845,20 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
     let run = |store: &JobStore, job: &str, action| {
         store.execute_authorized(job, &client, action, &signal, |_| Ok(()))
     };
-    let pending_state = run(&store, original.id(), Action::Submit).unwrap().1;
+
+    let reopened = JobStore::open(root.path()).unwrap();
+    let blocked = |error| matches!(error, StateError::EarlierEvidence(owner) if owner.as_slice() == original.id().as_bytes());
+    let pending_state = std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(&store, original.id(), Action::Submit));
+        let (entered, release) = READ_GATE.get().unwrap();
+        entered.wait();
+        // The owner's GET has not been answered and no POST has started.
+        // The competing job must not establish a stale empty-directory view.
+        let overlap = run(&reopened, alternate.id(), Action::Submit);
+        release.wait();
+        assert!(blocked(overlap.err().unwrap()));
+        first.join().unwrap().unwrap().1
+    });
     assert!(matches!(
         pending_state.evidence,
         EvidenceProgress::AwaitingReceipt { attempts: 1, .. }
@@ -840,13 +866,18 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
 
     // New store instance mimics restart. Both explicit frozen-job and new
     // source paths expose the original owner; neither transmits new content.
-    let reopened = JobStore::open(root.path()).unwrap();
-    let blocked = |error| matches!(error, StateError::EarlierEvidence(owner) if owner.as_slice() == original.id().as_bytes());
     assert!(blocked(
         run(&reopened, alternate.id(), Action::Submit)
             .err()
             .unwrap()
     ));
+    assert!(blocked(
+        reopened
+            .prepare_authorized(&repacked, None, &client, selection(), &signal)
+            .err()
+            .unwrap()
+    ));
+
     assert!(blocked(
         reopened
             .prepare_authorized(&repacked, None, &client, selection(), &signal)
@@ -891,5 +922,9 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
             .to_string_lossy()
             .ends_with(".claim")
     }));
+    // After release the competing job must read again. The map is now
+    // occupied, so even this explicit attempt cannot reach Evidence POST.
+    let after = run(&reopened, alternate.id(), Action::Submit).unwrap().1;
+    assert!(matches!(after.evidence, EvidenceProgress::Review { .. }));
     worker.join().unwrap();
 }
