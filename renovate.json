@@ -2,5 +2,14 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep the exact v3 credential implementation as the compatibility test oracle; production native stores remain updateable.",
+      "matchDepNames": [
+        "keyring-legacy"
+      ],
+      "enabled": false
+    }
   ]
 }
