@@ -1800,7 +1800,7 @@ dependencies = [
  "time",
  "ureq",
  "url",
- "windows-sys 0.60.2",
+ "windows-sys 0.101.0",
  "wry",
  "zeroize",
  "zip",
