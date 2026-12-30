@@ -75,9 +75,81 @@ struct WebsiteMap {
     #[serde(default)]
     lineup: Vec<RosterMember>,
     demo_status: String,
+    #[serde(default)]
+    demo_issues: Vec<DirectoryIssue>,
     import_id: Option<String>,
     demo_sha256: Option<String>,
     has_archive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectoryIssue {
+    code: String,
+}
+
+pub(crate) enum CurrentMap<'a> {
+    Found {
+        target: &'a Target,
+        import_id: Option<&'a str>,
+        demo_sha256: Option<&'a str>,
+        demo_status: &'a str,
+        has_archive: Option<bool>,
+    },
+    Missing,
+    Changed,
+}
+
+impl Directory {
+    pub(crate) fn current_map(&self, selected: Selection<'_>, demo: &str) -> CurrentMap<'_> {
+        if self.contract_version != DIRECTORY_SCHEMA {
+            return CurrentMap::Changed;
+        }
+        let mut chosen = None;
+        let mut hash_matches = 0;
+        for event in &self.events {
+            for series in &event.series {
+                for map in &series.maps {
+                    if map.demo_sha256.as_deref() == Some(demo) {
+                        hash_matches += 1;
+                    }
+                    if map.id != selected.match_map_id {
+                        continue;
+                    }
+                    if chosen.is_some()
+                        || !matches!(series.status.as_str(), "in_progress" | "finished")
+                        || !matching::valid_directory_target(event, series, map)
+                        || map.evidence_revision != selected.revision
+                        || map.completed_at.as_deref().is_none_or(str::is_empty)
+                        || map.score_a.is_none()
+                        || map.score_b.is_none()
+                        || map.import_id.as_deref().is_some_and(|s| !valid_guid(s))
+                        || map.demo_sha256.as_deref().is_some_and(|s| !valid_digest(s))
+                        || map.import_id.is_some() != map.demo_sha256.is_some()
+                        || map
+                            .demo_issues
+                            .iter()
+                            .any(|issue| issue.code == "STALE_EVIDENCE")
+                    {
+                        return CurrentMap::Changed;
+                    }
+                    chosen = Some(map);
+                }
+            }
+        }
+        let Some(map) = chosen else {
+            return CurrentMap::Missing;
+        };
+        if hash_matches > usize::from(map.demo_sha256.as_deref() == Some(demo)) {
+            return CurrentMap::Changed;
+        }
+        CurrentMap::Found {
+            target: &map.target,
+            import_id: map.import_id.as_deref(),
+            demo_sha256: map.demo_sha256.as_deref(),
+            demo_status: &map.demo_status,
+            has_archive: map.has_archive,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

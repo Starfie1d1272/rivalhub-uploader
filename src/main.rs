@@ -7,7 +7,7 @@ use rivalhub_uploader::evidence::{
     PlanInputError, Selection, materialize_file, plan_file,
 };
 use rivalhub_uploader::job::{
-    self, JobBinding, JobStore, PreparedJob,
+    self, JobBinding, JobStore, LivePreparation, PreparationReview, PreparedJob,
     state::{Action, JobState, StateError},
 };
 use rivalhub_uploader::{
@@ -40,6 +40,9 @@ Usage: rivalhub-uploader <command>
   prepare <file.zip|file.dem> --directory <catalog.json> --map-id ID --revision REV
       --job-root DIR --origin HTTPS --active-pairing-id GUID [--exporter <cs2df>] [--json]
                                             Freeze a local job (no website writes).
+  prepare <file.zip|file.dem> --site LOOPBACK --map-id ID --revision REV
+      --job-root DIR [--exporter <cs2df>] --isolated [--json]
+                                            Preflight live without website writes; prepare only what is missing.
   status <job-id> --job-root DIR [--json]     Verify the prepared job.
   resume <job-id> --job-root DIR [--json]     Reopen the exact frozen job offline.
   submit <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
@@ -290,6 +293,9 @@ fn job_result(command: &'static str, result: Result<PreparedJob, job::JobError>)
                 json!({
                     "command":command, "status":"ok", "jobState":"prepared",
                     "jobId":job.id(), "jobSchema":manifest.schema,
+                    "jobKind":if manifest.existing_import.is_some() { "archive_only" } else { "evidence" },
+                    "nextAction": if manifest.existing_import.is_some() { "archive_retry" } else { "submit" },
+                    "existingImport":manifest.existing_import,
                     "matchMapId":manifest.match_map_id, "evidenceRevision":manifest.evidence_revision,
                     "demoSha256":manifest.demo_sha256, "archiveSha256":manifest.archive_sha256,
                     "archiveBytes":manifest.archive_bytes, "requestDigest":manifest.request_digest,
@@ -310,6 +316,10 @@ fn prepare_command(args: &[OsString]) -> ExitCode {
         return emit(Problem::argument("prepare"), 2);
     };
     let mut values = std::collections::BTreeMap::new();
+    let (options, isolated) = match options.split_last() {
+        Some((flag, rest)) if flag == "--isolated" => (rest, true),
+        _ => (options, false),
+    };
     let (pairs, remainder) = options.as_chunks::<2>();
     for pair in pairs {
         let Some(flag) = pair[0].to_str() else {
@@ -322,6 +332,7 @@ fn prepare_command(args: &[OsString]) -> ExitCode {
                 | "--revision"
                 | "--job-root"
                 | "--origin"
+                | "--site"
                 | "--active-pairing-id"
                 | "--exporter"
         ) || values.insert(flag, pair[1].as_os_str()).is_some()
@@ -330,6 +341,74 @@ fn prepare_command(args: &[OsString]) -> ExitCode {
         }
     }
     if !remainder.is_empty() {
+        return emit(Problem::argument("prepare"), 2);
+    }
+    if isolated {
+        if ["--directory", "--origin", "--active-pairing-id"]
+            .iter()
+            .any(|key| values.contains_key(key))
+        {
+            return emit(Problem::argument("prepare"), 2);
+        }
+        let (Some(raw), Some(id), Some(revision), Some(root)) = (
+            values.get("--site").and_then(|s| s.to_str()),
+            values
+                .get("--map-id")
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty()),
+            values
+                .get("--revision")
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty()),
+            values.get("--job-root"),
+        ) else {
+            return emit(Problem::argument("prepare"), 2);
+        };
+        let site = match Site::parse(raw) {
+            Ok(site) => site,
+            Err(error) => return auth_problem("prepare", error),
+        };
+        let result = JobStore::open(Path::new(root))
+            .map_err(StateError::Job)
+            .and_then(|store| {
+                store.prepare_isolated(
+                    Path::new(source),
+                    values.get("--exporter").map(Path::new),
+                    site,
+                    Selection {
+                        match_map_id: id,
+                        revision,
+                    },
+                )
+            });
+        return match result {
+            Ok(LivePreparation::Prepared(job)) => job_result("prepare", Ok(*job)),
+            Ok(LivePreparation::Existing {
+                import_id,
+                match_map_id,
+                revision,
+                demo_sha256,
+                synced,
+            }) => emit(
+                json!({"command":"prepare","status":if synced {"ok"} else {"review"},
+                    "code":if synced {"ALREADY_SYNCED"} else {"EXISTING_IMPORT_NEEDS_ATTENTION"},
+                    "evidence":{"phase":"observed","importId":import_id,
+                        "current":if synced {"synced"} else {"needs_attention"}},
+                    "archive":{"phase":"present_on_site"},"matchMapId":match_map_id,
+                    "evidenceRevision":revision,"demoSha256":demo_sha256,
+                    "retryable":false,"nextAction":if synced {"complete"} else {"review"}}),
+                if synced { 0 } else { 3 },
+            ),
+            Ok(LivePreparation::Review(code)) => emit(
+                json!({"command":"prepare","status":"review","code":code,
+                    "retryable":matches!(code, PreparationReview::ArchiveStatusUnknown | PreparationReview::ArchivePreconditionUnsupported),
+                    "nextAction":"review"}),
+                3,
+            ),
+            Err(error) => state_problem("prepare", error),
+        };
+    }
+    if values.contains_key("--site") {
         return emit(Problem::argument("prepare"), 2);
     }
     let (Some(directory), Some(id), Some(revision), Some(root), Some(origin), Some(pairing_id)) = (
@@ -406,6 +485,7 @@ fn job_state_result(
             };
             emit(
                 json!({"command":command,"status":status,"jobState":"prepared","jobId":job.id(),
+                    "jobKind":if manifest.existing_import.is_some() { "archive_only" } else { "evidence" },
                     "jobSchema":manifest.schema,"stateSchema":state.schema,
                     "matchMapId":manifest.match_map_id,"evidenceRevision":manifest.evidence_revision,
                     "demoSha256":manifest.demo_sha256,"archiveSha256":manifest.archive_sha256,

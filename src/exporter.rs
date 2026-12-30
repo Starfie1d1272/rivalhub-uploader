@@ -134,11 +134,48 @@ fn export_into(
     let demo = demo
         .canonicalize()
         .map_err(|_| ExportError::InputUnavailable)?;
+    export_zip(&demo, exporter, timeout, dir.path())?;
+    let session =
+        analyze(&dir.path().join("map.zip"), request).map_err(|_| ExportError::OutputInvalid)?;
+    let report = match session.result() {
+        crate::AnalysisResult::Ok { report, .. }
+        | crate::AnalysisResult::Partial { report, .. }
+        | crate::AnalysisResult::Blocked { report } => report,
+    };
+    if let Some(source) = &report.provenance {
+        if source.declared_demo_sha256.as_deref() != Some(demo_hash(&demo)?.as_str()) {
+            return Err(ExportError::SourceChanged);
+        }
+        if source.schema_version != EXPORTER_SCHEMA || source.exporter_version != EXPORTER_VERSION {
+            return Err(ExportError::OutputInvalid);
+        }
+    }
+    Ok(PreparedExport {
+        directory: dir,
+        session,
+    })
+}
+
+pub(crate) fn export_archive_in(
+    demo: &Path,
+    exporter: &Path,
+    dir: &Path,
+) -> Result<(), ExportError> {
+    export_zip(demo, exporter, TIMEOUT, dir)
+}
+
+fn export_zip(
+    demo: &Path,
+    exporter: &Path,
+    timeout: Duration,
+    dir: &Path,
+) -> Result<(), ExportError> {
+    let demo = demo
+        .canonicalize()
+        .map_err(|_| ExportError::InputUnavailable)?;
     check_file(&demo, MAX_DEM_BYTES)?;
     let binary = trusted_bytes(exporter)?;
-    let executable = dir
-        .path()
-        .join(if cfg!(windows) { "cs2df.exe" } else { "cs2df" });
+    let executable = dir.join(if cfg!(windows) { "cs2df.exe" } else { "cs2df" });
     let mut target =
         File::create_new(&executable).map_err(|_| ExportError::TemporaryUnavailable)?;
     target
@@ -151,14 +188,14 @@ fn export_into(
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))
             .map_err(|_| ExportError::TemporaryUnavailable)?;
     }
-    let zip = dir.path().join("map.zip");
+    let zip = dir.join("map.zip");
     let mut cmd = Command::new(&executable);
     cmd.arg("export")
         .arg(&demo)
         .arg("-o")
         .arg(&zip)
         .args(["--research", "--compress-level", "3", "--quiet"])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -175,46 +212,28 @@ fn export_into(
     let child = cmd.spawn().map_err(|_| ExportError::LaunchFailed)?;
     wait_for_output(child, &zip, timeout)?;
     fs::remove_file(&executable).map_err(|_| ExportError::TemporaryUnavailable)?;
-    let session = analyze(&zip, request).map_err(|_| ExportError::OutputInvalid)?;
+    Ok(())
+}
 
-    // Compare the original file's current SHA-256 to the identity in the
-    // official exporter-produced manifest (no second export).
-    use crate::AnalysisResult;
-    let report = match session.result() {
-        AnalysisResult::Ok { report, .. }
-        | AnalysisResult::Partial { report, .. }
-        | AnalysisResult::Blocked { report } => report,
-    };
-    if let Some(source) = &report.provenance {
-        let file = check_file(&demo, MAX_DEM_BYTES)?;
-        let mut hasher = Sha256::new();
-        let mut bounded = file.take(MAX_DEM_BYTES + 1);
-        let mut buffer = vec![0u8; 64 * 1024];
-        let mut len = 0u64;
-        loop {
-            let n = bounded
-                .read(&mut buffer)
-                .map_err(|_| ExportError::InputUnavailable)?;
-            if n == 0 {
-                break;
-            }
-            len += n as u64;
-            hasher.update(&buffer[..n]);
+pub(crate) fn demo_hash(demo: &Path) -> Result<String, ExportError> {
+    let mut file = check_file(demo, MAX_DEM_BYTES)?.take(MAX_DEM_BYTES + 1);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|_| ExportError::InputUnavailable)?;
+        if n == 0 {
+            break;
         }
-        if len > MAX_DEM_BYTES {
-            return Err(ExportError::InputTooLarge);
-        }
-        if source.declared_demo_sha256.as_deref() != Some(hex(&hasher.finalize()).as_str()) {
-            return Err(ExportError::SourceChanged);
-        }
-        if source.schema_version != EXPORTER_SCHEMA || source.exporter_version != EXPORTER_VERSION {
-            return Err(ExportError::OutputInvalid);
-        }
+        len += n as u64;
+        hasher.update(&buffer[..n]);
     }
-    Ok(PreparedExport {
-        directory: dir,
-        session,
-    })
+    if len > MAX_DEM_BYTES {
+        return Err(ExportError::InputTooLarge);
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 fn wait_for_output(mut child: Child, zip: &Path, timeout: Duration) -> Result<(), ExportError> {

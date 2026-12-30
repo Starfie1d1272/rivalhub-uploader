@@ -25,6 +25,19 @@ Windows 使用官方 `cs2df.exe`，macOS arm64 与 Linux x64 使用官方 `cs2df
 
 `inspect` 返回清单和流状态；`analyze` 请求单图事实，默认 `full`，也支持 `combat`。JSON 输出为一个 `rivalhub-uploader-result/1` 对象，DAK 报告保留自己的 `resultSchema`。退出码：0 完成请求，2 参数或输入错误，3 请求全量但只能得到局部事实，4 原始 DEM 导出超时，6 内部或输出错误。显式 `--help` 输出普通文本。以上命令无需配对或网络。
 
+## 隔离站点预检与补档
+
+实时 `prepare` 只读取当前配对可见的目录，需要明确指定地图 ID 和 revision：
+
+```sh
+rivalhub-uploader prepare "match.dem" --exporter /path/to/cs2df --site http://127.0.0.1:3000 --map-id MAP_ID --revision REV --job-root /private/jobs --isolated --json
+rivalhub-uploader archive retry JOB_ID --job-root /private/jobs --site http://127.0.0.1:3000 --isolated --json
+```
+
+The candidate requires the negotiated current/1 archive precondition and its explicit server acknowledgement for archive PUTs.
+
+所选地图唯一命中相同 Demo 且归档存在时，直接返回网站状态，不重新导出。如果网站给出当前 import ID 并明确缺少归档，预检只冻结 ZIP 及当前导入身份。补档时再次检查地图、revision、import ID 和 Demo hash，只上传 ZIP。网站的归档存在标记不是对本地 ZIP 字节的回执。目标、归档状态或 hash 归属无法确认时，转为复核。没有现有导入的文件仍走 Evidence 作业。
+
 ## 开发阶段
 
 依据：[SPEC-020](https://github.com/Starfie1d1272/spec/blob/main/specs/SPEC-020-dak-toolchain-and-studio-rebuild.md) · [SPEC-021](https://github.com/Starfie1d1272/spec/blob/main/specs/SPEC-021-dak-single-map-facts-and-uploader.md)。
