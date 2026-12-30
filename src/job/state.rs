@@ -516,7 +516,7 @@ impl LockedJob {
         Ok(())
     }
 }
-fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
+pub(super) fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
     let path = directory.join("state.json");
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JobState::new(job)),
@@ -534,35 +534,38 @@ fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateErro
     Ok(state)
 }
 
+pub(super) fn state_lock(directory: &Path, create: bool) -> Result<File, StateError> {
+    let path = directory.join("state.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
+        _ => {}
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| StateError::Storage)?;
+    lock.try_lock().map_err(|_| StateError::Busy)?;
+    Ok(lock)
+}
+
 impl JobStore {
     /// Offline status never creates a lock file or publishes a state.
     pub fn status(&self, id: &str) -> Result<(PreparedJob, JobState), StateError> {
-        let job = self.resume(id)?;
-        let dir = job.archive.parent().ok_or(StateError::Integrity)?;
-        let state = read_state(&job, dir)?;
-        Ok((job, state))
+        super::cleanup::status(self, id)
     }
     fn lock_for_state(&self, id: &str, binding: &JobBinding) -> Result<LockedJob, StateError> {
-        let job = self.resume_for_mutation(id, binding)?;
+        let job = self.read_job(id, Some(binding))?;
         let directory = job
             .archive
             .parent()
             .ok_or(StateError::Integrity)?
             .to_path_buf();
-        let path = directory.join("state.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
-            _ => {}
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|_| StateError::Storage)?;
-        lock.try_lock().map_err(|_| StateError::Busy)?;
+        let lock = state_lock(&directory, true)?;
+        let job = job.verify_recoverable_archive(true)?;
         let state = read_state(&job, &directory)?;
         Ok(LockedJob {
             job,

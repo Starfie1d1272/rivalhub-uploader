@@ -680,6 +680,7 @@ dependencies = [
  "cs2-demo-analysis",
  "ctrlc",
  "keyring",
+ "rustix",
  "ryu-js",
  "serde",
  "serde_json",

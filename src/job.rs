@@ -1,5 +1,6 @@
 //! Local, immutable prepared jobs. No credentials or network writes.
 mod claim;
+pub mod cleanup;
 mod existing;
 pub use existing::{LivePreparation, PreparationReview};
 pub mod state;
@@ -29,6 +30,7 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobError {
     InvalidRoot,
+    ArchivePruned,
     InvalidBinding,
     InvalidId,
     Input(crate::InputError),
@@ -103,6 +105,7 @@ pub struct PreparedJob {
     target: Target,
     archive: PathBuf,
     validated_archive: Option<Vec<u8>>,
+    local_archive: cleanup::LocalArchive,
 }
 
 impl PreparedJob {
@@ -120,6 +123,9 @@ impl PreparedJob {
     }
     pub fn archive_path(&self) -> &Path {
         &self.archive
+    }
+    pub fn local_archive(&self) -> cleanup::LocalArchive {
+        self.local_archive
     }
 }
 
@@ -323,6 +329,7 @@ impl JobStore {
                     target,
                     archive: final_path.join("map.zip"),
                     validated_archive: None,
+                    local_archive: cleanup::LocalArchive::Retained,
                 })
             }
             Err(_) if fs::symlink_metadata(&final_path).is_ok() => self.resume(&id),
@@ -331,25 +338,17 @@ impl JobStore {
     }
 
     pub fn resume_for(&self, id: &str, binding: &JobBinding) -> Result<PreparedJob, JobError> {
-        self.resume_checked(id, Some(binding), false)
+        self.read_job(id, Some(binding))?
+            .verify_recoverable_archive(false)
     }
 
     /// Reopen without exporter, DAK reanalysis, credentials or website writes.
     /// Does not promote or delete interrupted staging directories.
     pub fn resume(&self, id: &str) -> Result<PreparedJob, JobError> {
-        self.resume_checked(id, None, false)
+        self.read_job(id, None)?.verify_recoverable_archive(false)
     }
 
-    fn resume_for_mutation(&self, id: &str, binding: &JobBinding) -> Result<PreparedJob, JobError> {
-        self.resume_checked(id, Some(binding), true)
-    }
-
-    fn resume_checked(
-        &self,
-        id: &str,
-        expected: Option<&JobBinding>,
-        retain_archive: bool,
-    ) -> Result<PreparedJob, JobError> {
+    fn read_job(&self, id: &str, expected: Option<&JobBinding>) -> Result<PreparedJob, JobError> {
         if !valid_digest(id) {
             return Err(JobError::InvalidId);
         }
@@ -411,8 +410,30 @@ impl JobStore {
         {
             return Err(JobError::Integrity);
         }
-        let archive = directory.join("map.zip");
-        let archive_bytes = read_private(&archive, max_zip_bytes())?;
+        Ok(PreparedJob {
+            id: id.into(),
+            manifest,
+            request,
+            target,
+            archive: directory.join("map.zip"),
+            validated_archive: None,
+            local_archive: cleanup::LocalArchive::Retained,
+        })
+    }
+}
+
+impl PreparedJob {
+    fn verify_recoverable_archive(self, retain_archive: bool) -> Result<Self, JobError> {
+        if cleanup::has_cleanup_intent(&self)? {
+            return Err(JobError::ArchivePruned);
+        }
+        self.verify_archive(retain_archive)
+    }
+
+    fn verify_archive(mut self, retain_archive: bool) -> Result<Self, JobError> {
+        let manifest = &self.manifest;
+        let target = &self.target;
+        let archive_bytes = read_private(&self.archive, max_zip_bytes())?;
         let inspected = cs2_demo_analysis::reader::inspect_zip(&archive_bytes);
         let provenance = inspected.provenance.ok_or(JobError::Integrity)?;
         if inspected
@@ -437,20 +458,10 @@ impl JobStore {
         {
             return Err(JobError::Integrity);
         }
-        Ok(PreparedJob {
-            id: id.into(),
-            manifest,
-            request,
-            target,
-            archive,
-            validated_archive: if retain_archive
-                && archive_bytes.len() <= crate::auth::MAX_ARCHIVE_BYTES
-            {
-                Some(archive_bytes)
-            } else {
-                None
-            },
-        })
+        if retain_archive && archive_bytes.len() <= crate::auth::MAX_ARCHIVE_BYTES {
+            self.validated_archive = Some(archive_bytes);
+        }
+        Ok(self)
     }
 }
 
@@ -540,7 +551,11 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, JobError> {
 }
 
 fn hash_file(path: &Path, limit: u64) -> Result<(String, u64), JobError> {
-    let mut file = assert_private_file(path, limit)?.take(limit + 1);
+    hash_reader(assert_private_file(path, limit)?, limit)
+}
+
+fn hash_reader(reader: impl Read, limit: u64) -> Result<(String, u64), JobError> {
+    let mut file = reader.take(limit + 1);
     let mut digest = Sha256::new();
     let mut total = 0u64;
     let mut buffer = vec![0; 64 * 1024];

@@ -44,6 +44,272 @@ fn cli(args: &[&OsStr], exit: i32) -> Value {
 }
 
 #[test]
+fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
+    use rivalhub_uploader::{
+        auth::{ArchiveReceipt, ArchiveStatus},
+        evidence::Target,
+        job::{
+            ExistingImport, JOB_SCHEMA, JobBinding, JobManifest,
+            cleanup::{RETENTION_SECONDS, SCHEMA},
+            state::{ArchiveProgress, CurrentEvidence, EvidenceProgress, JobState, STATE_SCHEMA},
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+
+    #[cfg(windows)]
+    let root = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    #[cfg(unix)]
+    let root = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    };
+    let hash = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let origin = "http://127.0.0.1:9";
+    let import = "11111111-1111-4111-8111-111111111111";
+    let target: Target = serde_json::from_value(
+        serde_json::from_str::<Value>(include_str!("fixtures/directory-v1.json")).unwrap()
+            ["events"][0]["series"][0]["maps"][0]["target"].clone()
+    ).unwrap();
+    // The cleanup contract checks exact byte lineage, not the ZIP decoder or a live site.
+    let owned = b"fixture archive bytes";
+    let manifest = JobManifest {
+        schema: JOB_SCHEMA.into(),
+        binding: JobBinding {
+            site_origin: origin.into(),
+            pairing_id: import.into(),
+        },
+        match_map_id: target.match_map_id.clone(),
+        evidence_revision: target.evidence_revision.clone(),
+        demo_sha256: "1".repeat(64),
+        archive_sha256: hash(owned),
+        source_schema_version: "cs2-demo-format/3.2".into(),
+        source_exporter_version: "6.2.0".into(),
+        archive_exporter_header: "cs2df/6.2.0".into(),
+        archive_bytes: owned.len() as u64,
+        request_digest: None,
+        request_bytes: None,
+        idempotency_key: None,
+        existing_import: Some(ExistingImport {
+            target,
+            import_id: import.into(),
+        }),
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let id = hash(&bytes);
+    let dir = root.path().join(&id);
+    fs::create_dir(&dir).unwrap();
+    let zip = dir.join("map.zip");
+    let job_path = dir.join("job.json");
+    let state_path = dir.join("state.json");
+    let lock_path = dir.join("state.lock");
+    let intent_path = dir.join("archive-cleanup.json");
+    fs::write(&job_path, &bytes).unwrap();
+    fs::write(&zip, owned).unwrap();
+    fs::write(&lock_path, []).unwrap();
+    let source = root.path().join("source.zip");
+    fs::write(&source, owned).unwrap();
+    let orphan = root.path().join(".pending-legacy");
+    fs::create_dir(&orphan).unwrap();
+    fs::write(orphan.join("map.zip"), owned).unwrap();
+    let known = ArchiveProgress::Verified {
+        receipt: ArchiveReceipt {
+            status: ArchiveStatus::AlreadyStored,
+            import_id: import.into(),
+            archive_sha256: manifest.archive_sha256.clone(),
+            byte_size: manifest.archive_bytes,
+            precondition: Some("current/1".into()),
+        },
+    };
+    let mut state = JobState {
+        schema: STATE_SCHEMA.into(),
+        job_id: id.clone(),
+        evidence: EvidenceProgress::Observed {
+            import_id: import.into(),
+            current: CurrentEvidence::Synced,
+        },
+        archive: known.clone(),
+        interrupted: false,
+    };
+    let expire = || {
+        fs::File::options()
+            .write(true)
+            .open(&state_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(RETENTION_SECONDS + 60))
+            .unwrap()
+    };
+    let call = |command: &str, apply, exit| {
+        let mut args = vec![
+            OsStr::new(command),
+            OsStr::new(&id),
+            OsStr::new("--job-root"),
+            root.path().as_os_str(),
+        ];
+        if apply {
+            args.push(OsStr::new("--apply"));
+        }
+        cli(&args, exit)
+    };
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(
+        call("cleanup", true, 0)["report"]["disposition"],
+        "within_retention"
+    );
+
+    state.archive = ArchiveProgress::PresentOnSite;
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    expire();
+    assert_eq!(
+        call("cleanup", true, 0)["report"]["disposition"],
+        "recovery_required"
+    );
+    state.archive = ArchiveProgress::AwaitingReceipt {
+        attempts: 1,
+        last_failure: None,
+    };
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    expire();
+    assert_eq!(
+        call("cleanup", true, 0)["report"]["disposition"],
+        "recovery_required"
+    );
+
+    state.archive = known;
+    let state_bytes = serde_json::to_vec(&state).unwrap();
+    fs::write(&state_path, &state_bytes).unwrap();
+    expire();
+    let claim = root.path().join(format!(
+        ".evidence-{}.claim",
+        hash(format!("{origin}\n{}", manifest.match_map_id.to_ascii_lowercase()).as_bytes())
+    ));
+    fs::write(&claim, id.as_bytes()).unwrap();
+    assert_eq!(
+        call("cleanup", true, 0)["report"]["disposition"],
+        "recovery_required"
+    );
+    assert_eq!(fs::read(&claim).unwrap(), id.as_bytes());
+    fs::remove_file(&claim).unwrap();
+
+    let preview = call("cleanup", false, 0);
+    assert_eq!(preview["mode"], "preview");
+    assert_eq!(preview["cleanupSchema"], SCHEMA);
+    assert_eq!(preview["report"]["disposition"], "eligible");
+    assert_eq!(preview["report"]["reclaimedBytes"], 0);
+    assert!(!intent_path.exists());
+    assert_eq!(fs::read(&zip).unwrap(), owned);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(call("cleanup", true, 4)["code"], "JOB_BUSY");
+    drop(lock);
+
+    let alternate = vec![b'!'; owned.len()];
+    fs::write(&zip, &alternate).unwrap();
+    assert_eq!(
+        call("cleanup", true, 5)["code"],
+        "JOB_STATE_INTEGRITY_MISMATCH"
+    );
+    assert!(!intent_path.exists());
+    assert_eq!(fs::read(&zip).unwrap(), alternate);
+    fs::remove_file(&zip).unwrap();
+    fs::hard_link(&source, &zip).unwrap();
+    assert_eq!(
+        call("cleanup", true, 5)["code"],
+        "JOB_STATE_INTEGRITY_MISMATCH"
+    );
+    assert!(!intent_path.exists());
+    fs::remove_file(&zip).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&source, &zip).unwrap();
+        assert_eq!(call("cleanup", true, 5)["code"], "JOB_INTEGRITY_MISMATCH");
+        assert!(!intent_path.exists());
+        fs::remove_file(&zip).unwrap();
+    }
+
+    assert_eq!(call("status", false, 5)["code"], "JOB_INTEGRITY_MISMATCH");
+    fs::write(&zip, owned).unwrap();
+    let applied = call("cleanup", true, 0);
+    assert_eq!(applied["report"]["disposition"], "pruned");
+    assert_eq!(applied["report"]["reclaimedBytes"], owned.len());
+    assert!(!zip.exists());
+    assert_eq!(fs::read(&source).unwrap(), owned);
+    assert_eq!(fs::read(orphan.join("map.zip")).unwrap(), owned);
+    assert_eq!(fs::read(&job_path).unwrap(), bytes);
+    assert_eq!(fs::read(&state_path).unwrap(), state_bytes);
+
+    // Exercise ordinary failed pre-job staging without touching surviving orphans.
+    let catalog = root.path().join("catalog.json");
+    fs::write(&catalog, include_str!("fixtures/directory-v1.json")).unwrap();
+    let before = fs::read_dir(root.path()).unwrap().count();
+    let prepared = cli(
+        &[
+            OsStr::new("prepare"),
+            source.as_os_str(),
+            OsStr::new("--directory"),
+            catalog.as_os_str(),
+            OsStr::new("--map-id"),
+            OsStr::new(&manifest.match_map_id),
+            OsStr::new("--revision"),
+            OsStr::new(&manifest.evidence_revision),
+            OsStr::new("--job-root"),
+            root.path().as_os_str(),
+            OsStr::new("--origin"),
+            OsStr::new(origin),
+            OsStr::new("--active-pairing-id"),
+            OsStr::new(import),
+        ],
+        3,
+    );
+    assert_eq!(prepared["code"], "JOB_EVIDENCE_UNAVAILABLE");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before);
+    assert_eq!(fs::read(&source).unwrap(), owned);
+
+    let status = call("status", false, 0);
+    assert_eq!(status["localArchive"], "pruned");
+    assert_eq!(
+        status["archive"]["receipt"]["archiveSha256"],
+        manifest.archive_sha256
+    );
+    assert_eq!(status["nextAction"], "complete");
+    assert_eq!(
+        call("resume", false, 3)["code"],
+        "JOB_ARCHIVE_RETENTION_ENDED"
+    );
+    assert_eq!(call("cleanup", true, 0)["report"]["reclaimedBytes"], 0);
+
+    // Simulate a crash after persisting the intent, before unlinking the ZIP.
+    fs::write(&zip, owned).unwrap();
+    assert_eq!(
+        call("cleanup", false, 0)["report"]["disposition"],
+        "cleanup_pending"
+    );
+    assert_eq!(call("status", false, 0)["localArchive"], "cleanup_pending");
+    assert_eq!(
+        call("resume", false, 3)["code"],
+        "JOB_ARCHIVE_RETENTION_ENDED"
+    );
+    assert_eq!(
+        call("cleanup", true, 0)["report"]["reclaimedBytes"],
+        owned.len()
+    );
+    assert!(!zip.exists());
+}
+
+#[test]
 fn offline_input_failures_are_structured() {
     let dir = Temp::new();
     let bad = dir.0.join("损坏 的比赛.zip");

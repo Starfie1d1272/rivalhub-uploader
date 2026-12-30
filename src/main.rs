@@ -70,6 +70,8 @@ Usage: rivalhub-uploader <command>
                                             Preflight live without website writes; prepare only what is missing.
   status <job-id> --job-root DIR [--json]     Verify the prepared job.
   resume <job-id> --job-root DIR [--json]     Reopen the exact frozen job offline.
+  cleanup <job-id> --job-root DIR [--apply] [--json]
+                                            Preview or remove one expired, confirmed local ZIP copy.
   submit <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
                                             Submit the frozen job to the isolated site.
   resume <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
@@ -561,7 +563,7 @@ fn job_state_result(
             };
             let mut report = json!({"command":command,"status":status,"jobState":"prepared","jobId":job.id(),
                 "jobKind":if manifest.existing_import.is_some() { "archive_only" } else { "evidence" },
-                "jobSchema":manifest.schema,"stateSchema":state.schema,
+                "jobSchema":manifest.schema,"stateSchema":state.schema,"localArchive":job.local_archive(),
                 "matchMapId":manifest.match_map_id,"evidenceRevision":manifest.evidence_revision,
                 "demoSha256":manifest.demo_sha256,"archiveSha256":manifest.archive_sha256,
                 "archiveBytes":manifest.archive_bytes,"requestDigest":manifest.request_digest,
@@ -654,7 +656,13 @@ fn offline_reopen(command: &'static str, root: &Path, id: &str) -> Outcome {
     }
     let result = JobStore::open(root)
         .map_err(StateError::Job)
-        .and_then(|store| store.status(id));
+        .and_then(|store| store.status(id))
+        .and_then(|(job, state)| {
+            if command == "resume" && job.local_archive() != job::cleanup::LocalArchive::Retained {
+                return Err(job::JobError::ArchivePruned.into());
+            }
+            Ok((job, state))
+        });
     let (mut report, exit) = job_state_result(command, false, result);
     if command == "resume" && cancelled() {
         report["status"] = json!("cancelled");
@@ -664,6 +672,23 @@ fn offline_reopen(command: &'static str, root: &Path, id: &str) -> Outcome {
         return (report, 130);
     }
     (report, exit)
+}
+
+fn cleanup_command(id: &OsString, root: &OsString, apply: bool) -> ExitCode {
+    let Some(id) = id.to_str() else {
+        return emit(Problem::argument("cleanup"), 2);
+    };
+    match JobStore::open(Path::new(root))
+        .map_err(StateError::Job)
+        .and_then(|store| store.cleanup_archive(id, apply))
+    {
+        Ok(report) => emit(
+            json!({"command":"cleanup","status":"ok","cleanupSchema":job::cleanup::SCHEMA,
+                "mode":if apply {"apply"} else {"preview"},"jobId":id,"report":report}),
+            0,
+        ),
+        Err(error) => emit_outcome(state_problem("cleanup", error)),
+    }
 }
 
 fn isolated_command(
@@ -724,7 +749,8 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume", "submit", "archive retry", "batch"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume", "submit", "archive retry", "batch", "cleanup"],
+                "cleanup":{"schema":job::cleanup::SCHEMA,"retentionSeconds":job::cleanup::RETENTION_SECONDS},
                 "batch":{"mode":"ndjson","maxLineBytes":batch::MAX_LINE_BYTES},
                 "jobSchema":job::JOB_SCHEMA, "stateSchema":job::state::STATE_SCHEMA,
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
@@ -752,6 +778,15 @@ fn main() -> ExitCode {
         (Some("pair"), _) => emit(Problem::argument("pair"), 2),
         (Some("targets"), _) => emit(Problem::argument("targets"), 2),
         (Some("prepare"), args) => prepare_command(args),
+        (Some("cleanup"), [id, flag, root]) if flag == "--job-root" => {
+            cleanup_command(id, root, false)
+        }
+        (Some("cleanup"), [id, flag, root, apply])
+            if flag == "--job-root" && apply == "--apply" =>
+        {
+            cleanup_command(id, root, true)
+        }
+        (Some("cleanup"), _) => emit(Problem::argument("cleanup"), 2),
         (Some("batch"), [file, root_flag, root, site_flag, site, isolated, ndjson])
             if root_flag == "--job-root"
                 && site_flag == "--site"
