@@ -16,6 +16,17 @@ sha2 = "0.11"
 ryu-js = "1.0"
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
+ureq = { version = "3.3", default-features = false }
+url = "2.5"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+ureq = { version = "3.3", default-features = false, features = ["native-tls-no-default"] }
 
 [dev-dependencies]
 zip = { version = "9.10.1", default-features = false }
