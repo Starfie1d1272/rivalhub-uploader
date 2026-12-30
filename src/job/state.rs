@@ -137,6 +137,13 @@ impl Failure {
             }
         }
     }
+    fn from_archive_mutation(error: MutationError) -> Self {
+        let mut failure = Self::from_mutation(error);
+        if failure.http_status == Some(413) {
+            failure.code = FailureCode::ArchiveTooLarge;
+        }
+        failure
+    }
     fn waits(&self) -> bool {
         self.retry_not_before_unix
             .is_some_and(|deadline| now() < deadline)
@@ -215,6 +222,7 @@ pub enum EvidenceProgress {
         failure: Failure,
     },
     Rejected {
+        attempts: u8,
         failure: Failure,
     },
 }
@@ -236,6 +244,7 @@ pub enum ArchiveProgress {
     },
     PresentUnknown,
     Blocked {
+        attempts: u8,
         failure: Failure,
     },
 }
@@ -269,12 +278,18 @@ impl JobState {
             {
                 return false;
             }
+            EvidenceProgress::Rejected { attempts, .. } if *attempts > MAX_ATTEMPTS => {
+                return false;
+            }
             _ => None,
         };
         match &self.archive {
             ArchiveProgress::NotStarted => true,
             ArchiveProgress::AwaitingReceipt { attempts, .. } => {
                 known.is_some() && (1..=MAX_ATTEMPTS).contains(attempts)
+            }
+            ArchiveProgress::Blocked { attempts, .. } => {
+                known.is_some() && *attempts <= MAX_ATTEMPTS
             }
             ArchiveProgress::Verified { receipt } => {
                 known.is_some_and(|e| e.import_id == receipt.import_id)
@@ -286,8 +301,8 @@ impl JobState {
     }
     pub fn execution_exit(&self) -> u8 {
         let failure = match (&self.evidence, &self.archive) {
-            (EvidenceProgress::Rejected { failure }, _)
-            | (_, ArchiveProgress::Blocked { failure }) => Some(failure),
+            (EvidenceProgress::Rejected { failure, .. }, _)
+            | (_, ArchiveProgress::Blocked { failure, .. }) => Some(failure),
             _ => None,
         };
         if failure.is_some_and(|failure| {
@@ -329,9 +344,20 @@ impl JobState {
             {
                 "review"
             }
+            EvidenceProgress::AwaitingReceipt {
+                last_failure: Some(f),
+                ..
+            } if matches!(
+                f.code,
+                FailureCode::UpdateRequired | FailureCode::Unauthorized | FailureCode::Forbidden
+            ) =>
+            {
+                failure_action(f)
+            }
             EvidenceProgress::AwaitingReceipt { .. } => "resume",
             EvidenceProgress::Review { .. } => "review",
-            EvidenceProgress::Rejected { failure } => failure_action(failure),
+            EvidenceProgress::Rejected { attempts, .. } if *attempts >= MAX_ATTEMPTS => "review",
+            EvidenceProgress::Rejected { failure, .. } => failure_action(failure),
             EvidenceProgress::Received {
                 current: CurrentEvidence::Unconfirmed,
                 ..
@@ -353,16 +379,43 @@ impl JobState {
                 }
                 ArchiveProgress::Verified { .. } => "review",
                 ArchiveProgress::PresentUnknown => "archive_retry",
-                ArchiveProgress::Blocked { failure }
-                    if failure.code == FailureCode::ArchiveStatusUnknown =>
+                ArchiveProgress::Blocked { attempts, .. } if *attempts >= MAX_ATTEMPTS => "review",
+                ArchiveProgress::Blocked { failure, .. }
+                    if matches!(
+                        failure.code,
+                        FailureCode::ArchiveStatusUnknown | FailureCode::NotFound
+                    ) =>
                 {
                     "archive_retry"
                 }
-                ArchiveProgress::Blocked { failure } => failure_action(failure),
+                ArchiveProgress::Blocked { failure, .. } => failure_action(failure),
             },
         }
     }
 }
+fn retry_evidence(failure: &Failure, attempts: u8, action: Action) -> bool {
+    attempts < MAX_ATTEMPTS
+        && action == Action::Resume
+        && matches!(
+            failure.code,
+            FailureCode::UpdateRequired | FailureCode::Unauthorized | FailureCode::Forbidden
+        )
+        && !failure.waits()
+}
+
+fn retry_archive(failure: &Failure, attempts: u8, action: Action) -> bool {
+    attempts < MAX_ATTEMPTS
+        && action == Action::ArchiveRetry
+        && matches!(
+            failure.code,
+            FailureCode::ArchiveStatusUnknown
+                | FailureCode::NotFound
+                | FailureCode::Unauthorized
+                | FailureCode::Forbidden
+        )
+        && !failure.waits()
+}
+
 fn failure_action(f: &Failure) -> &'static str {
     match f.code {
         FailureCode::Unauthorized | FailureCode::Forbidden => "pair",
@@ -480,15 +533,16 @@ impl JobStore {
         match (&locked.state.evidence, action) {
             (EvidenceProgress::Prepared, Action::Resume) => return Err(StateError::UseSubmit),
             (
-                EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. },
+                EvidenceProgress::AwaitingReceipt { .. }
+                | EvidenceProgress::Received { .. }
+                | EvidenceProgress::Rejected { .. },
                 Action::Submit,
             ) => return Err(StateError::UseResume),
             _ => {}
         }
-        if matches!(
-            &locked.state.evidence,
-            EvidenceProgress::Review { .. } | EvidenceProgress::Rejected { .. }
-        ) {
+        if matches!(&locked.state.evidence, EvidenceProgress::Review { .. })
+            || matches!(&locked.state.evidence, EvidenceProgress::Rejected { attempts, failure } if !retry_evidence(failure, *attempts, action))
+        {
             return Ok(locked.finish());
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
@@ -503,7 +557,8 @@ impl JobStore {
             }
             let attempts = match &locked.state.evidence {
                 EvidenceProgress::Prepared => 0,
-                EvidenceProgress::AwaitingReceipt { attempts, .. } => *attempts,
+                EvidenceProgress::AwaitingReceipt { attempts, .. }
+                | EvidenceProgress::Rejected { attempts, .. } => *attempts,
                 _ => unreachable!(),
             };
             let safe_to_post = can_post(&observed);
@@ -516,7 +571,10 @@ impl JobStore {
                     FailureCode::CurrentTargetChanged
                 };
                 // Preserve that an earlier request may have committed.
-                if attempts > 0 {
+                if matches!(
+                    &locked.state.evidence,
+                    EvidenceProgress::AwaitingReceipt { .. }
+                ) {
                     locked.state.evidence = EvidenceProgress::AwaitingReceipt {
                         attempts,
                         last_failure: Some(Failure::local(code)),
@@ -546,12 +604,17 @@ impl JobStore {
             }
             if locked.job.request.body.len() > crate::evidence::MAX_EVIDENCE_BYTES {
                 locked.state.evidence = EvidenceProgress::Rejected {
+                    attempts,
                     failure: Failure::local(FailureCode::EvidenceTooLarge),
                 };
                 locked.save()?;
                 return Ok(locked.finish());
             }
             check_binding(&site, &binding)?;
+            let prior_uncertain = matches!(
+                &locked.state.evidence,
+                EvidenceProgress::AwaitingReceipt { .. }
+            );
             let attempts = attempts + 1;
             locked.state.evidence = EvidenceProgress::AwaitingReceipt {
                 attempts,
@@ -581,13 +644,15 @@ impl JobStore {
                             }
                     );
                     let failure = Failure::from_mutation(error);
-                    locked.state.evidence = if uncertain {
+                    locked.state.evidence = if uncertain
+                        || (prior_uncertain && retry_evidence(&failure, 0, Action::Resume))
+                    {
                         EvidenceProgress::AwaitingReceipt {
                             attempts,
                             last_failure: Some(failure),
                         }
                     } else {
-                        EvidenceProgress::Rejected { failure }
+                        EvidenceProgress::Rejected { attempts, failure }
                     };
                     locked.save()?;
                     return Ok(locked.finish());
@@ -615,11 +680,10 @@ impl JobStore {
         let attempts = match &locked.state.archive {
             ArchiveProgress::NotStarted => 0,
             ArchiveProgress::PresentUnknown if action == Action::ArchiveRetry => 0,
-            ArchiveProgress::Blocked { failure }
-                if action == Action::ArchiveRetry
-                    && failure.code == FailureCode::ArchiveStatusUnknown =>
+            ArchiveProgress::Blocked { attempts, failure }
+                if retry_archive(failure, *attempts, action) =>
             {
-                0
+                *attempts
             }
             ArchiveProgress::AwaitingReceipt {
                 attempts,
@@ -637,6 +701,7 @@ impl JobStore {
                 ArchiveProgress::PresentUnknown
             } else {
                 ArchiveProgress::Blocked {
+                    attempts,
                     failure: Failure::local(FailureCode::ArchiveStatusUnknown),
                 }
             };
@@ -645,6 +710,7 @@ impl JobStore {
         }
         if attempts >= MAX_ATTEMPTS {
             locked.state.archive = ArchiveProgress::Blocked {
+                attempts,
                 failure: Failure::local(FailureCode::AttemptLimit),
             };
             locked.save()?;
@@ -652,6 +718,7 @@ impl JobStore {
         }
         let Some(bytes) = locked.job.validated_archive.as_deref() else {
             locked.state.archive = ArchiveProgress::Blocked {
+                attempts,
                 failure: Failure::local(FailureCode::ArchiveTooLarge),
             };
             locked.save()?;
@@ -682,14 +749,14 @@ impl JobStore {
                             ..
                         }
                 );
-                let failure = Failure::from_mutation(error);
+                let failure = Failure::from_archive_mutation(error);
                 locked.state.archive = if uncertain {
                     ArchiveProgress::AwaitingReceipt {
                         attempts,
                         last_failure: Some(failure),
                     }
                 } else {
-                    ArchiveProgress::Blocked { failure }
+                    ArchiveProgress::Blocked { attempts, failure }
                 };
             }
         }
@@ -817,6 +884,51 @@ mod tests {
     use crate::job::tests::{binding, catalog_for, test_root};
 
     #[test]
+    fn explicit_recovery_only_for_known_no_commit_failures() {
+        for code in [
+            FailureCode::UpdateRequired,
+            FailureCode::Unauthorized,
+            FailureCode::Forbidden,
+        ] {
+            let failure = Failure::local(code);
+            assert!(retry_evidence(&failure, 1, Action::Resume));
+            assert!(!retry_evidence(&failure, MAX_ATTEMPTS, Action::Resume));
+            assert!(!retry_evidence(&failure, 1, Action::Submit));
+            assert!(!retry_evidence(&failure, 1, Action::ArchiveRetry));
+        }
+        for code in [
+            FailureCode::NotFound,
+            FailureCode::Unauthorized,
+            FailureCode::Forbidden,
+            FailureCode::ArchiveStatusUnknown,
+        ] {
+            let failure = Failure::local(code);
+            assert!(retry_archive(&failure, 1, Action::ArchiveRetry));
+            assert!(!retry_archive(&failure, MAX_ATTEMPTS, Action::ArchiveRetry));
+            assert!(!retry_archive(&failure, 1, Action::Submit));
+            assert!(!retry_archive(&failure, 1, Action::Resume));
+        }
+        let oversized = Failure::from_archive_mutation(MutationError::Rejected {
+            http_status: 413,
+            code: RejectionCode::ValidationFailed,
+            retry_after_seconds: None,
+        });
+        assert_eq!(oversized.code, FailureCode::ArchiveTooLarge);
+        assert!(!retry_archive(&oversized, 1, Action::ArchiveRetry));
+        for code in [
+            FailureCode::ContentConflict,
+            FailureCode::ValidationFailed,
+            FailureCode::ArchiveTooLarge,
+            FailureCode::Timeout,
+            FailureCode::AttemptLimit,
+        ] {
+            let failure = Failure::local(code);
+            assert!(!retry_evidence(&failure, 1, Action::Resume));
+            assert!(!retry_archive(&failure, 1, Action::ArchiveRetry));
+        }
+    }
+
+    #[test]
     #[ignore = "uses the pinned public real-map fixture"]
     fn durable_state_reopens_pending_and_validates_receipt_lineage() {
         let root = test_root();
@@ -867,6 +979,22 @@ mod tests {
             EvidenceProgress::AwaitingReceipt { attempts: 1, .. }
         ));
         let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        locked.state.evidence = EvidenceProgress::Rejected {
+            attempts: 1,
+            failure: Failure::local(FailureCode::UpdateRequired),
+        };
+        locked.save().unwrap();
+        drop(locked);
+        let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        assert_eq!(locked.state.next_action(), "upgrade");
+        assert!(
+            matches!(&locked.state.evidence, EvidenceProgress::Rejected { attempts: 1, failure } if retry_evidence(failure, 1, Action::Resume))
+        );
+        locked.state.evidence = EvidenceProgress::AwaitingReceipt {
+            attempts: 2,
+            last_failure: None,
+        };
+        locked.save().unwrap();
         let map = serde_json::json!({
             "id":target.match_map_id, "mapName":target.expected_map_name,
             "evidenceRevision":target.evidence_revision,"target":target,
@@ -928,6 +1056,21 @@ mod tests {
             locked.state.archive,
             ArchiveProgress::AwaitingReceipt { attempts: 1, .. }
         ));
+        locked.state.archive = ArchiveProgress::Blocked {
+            attempts: 2,
+            failure: Failure {
+                code: FailureCode::NotFound,
+                http_status: Some(404),
+                retry_not_before_unix: None,
+            },
+        };
+        locked.save().unwrap();
+        drop(locked);
+        let mut locked = store.lock_for_state(&id, &binding).unwrap();
+        assert_eq!(locked.state.next_action(), "archive_retry");
+        assert!(
+            matches!(&locked.state.archive, ArchiveProgress::Blocked { attempts: 2, failure } if retry_archive(failure, 2, Action::ArchiveRetry))
+        );
         let mut receipt = ArchiveReceipt {
             status: crate::auth::ArchiveStatus::AlreadyStored,
             import_id: import.into(),

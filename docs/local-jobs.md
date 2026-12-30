@@ -57,3 +57,6 @@ rivalhub-uploader archive retry JOB_ID --job-root JOBS --site http://127.0.0.1:3
 同一 ZIP 字节（10MiB网站限额），原导出文件不会再次生成。操作中断后可通过
 `status` 读取持久状态，按 `nextAction` 决定下一步；每次显式操作的网络
 写入次数有界，不自动无限重试。归档重试只允许已有准确 Evidence 回执的作业。
+
+
+A definite client-update requirement or permission denial allows an explicit `resume` after recovery with the same active pairing and unchanged target. A definite archive endpoint 404 or permission denial allows `archive retry` only, using the existing Evidence receipt and exact ZIP. Each operation is bounded to three attempts; archive 413 is `ARCHIVE_TOO_LARGE`, not a retryable error.
