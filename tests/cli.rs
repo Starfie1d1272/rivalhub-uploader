@@ -240,4 +240,76 @@ fn plan_a_real_public_map_against_an_offline_directory() {
     if let Some(path) = std::env::var_os("UPLOADER_V1_RESULT") {
         fs::write(path, serde_json::to_vec(&evidence).unwrap()).unwrap();
     }
+
+    // Alter exact source spellings only; retain the same observed enemy kills
+    // and source rows. Each raw key must remain distinct despite DAK folding
+    // them into one canonical weapon for the conservation cross-check.
+    let aliased = dir.0.join("鍙ゅ牎 姝﹀櫒鍒悕.zip");
+    rewrite_weapon_alias_fixture(&zip, &aliased, &facts["players"]);
+    prepared[1] = aliased.as_os_str();
+    let result = cli(&prepared, 0);
+    for weapon in ["weapon_ak47", "AK47", "  weapon_AK47  "] {
+        assert_eq!(
+            result["payload"]["sourceFacts"]["kills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|k| k["weapon"] == weapon)
+                .count(),
+            1
+        );
+        let summaries = result["payload"]["summaries"]["playerWeapons"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .filter(|w| w["weapon"] == weapon && w["kills"] == 1)
+                .count(),
+            1
+        );
+    }
+    if let Some(path) = std::env::var_os("UPLOADER_V1_ALIAS_RESULT") {
+        fs::write(path, serde_json::to_vec(&result).unwrap()).unwrap();
+    }
+}
+
+fn rewrite_weapon_alias_fixture(source: &std::path::Path, dest: &std::path::Path, players: &Value) {
+    use std::io::{Read, Write};
+    let mut input = zip::ZipArchive::new(fs::File::open(source).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(fs::File::create(dest).unwrap());
+    for index in 0..input.len() {
+        let mut entry = input.by_index(index).unwrap();
+        if entry.name().unwrap() != "kills.json" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        let mut rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        let targets = rows
+            .iter_mut()
+            .filter(|row| {
+                row["weapon"] == "ak47"
+                    && row["killerIndex"]
+                        .as_u64()
+                        .zip(row["victimIndex"].as_u64())
+                        .is_some_and(|(k, v)| {
+                            players[k as usize]["team"] != players[v as usize]["team"]
+                        })
+            })
+            .take(3)
+            .collect::<Vec<_>>();
+        assert_eq!(targets.len(), 3);
+        for (row, spelling) in targets
+            .into_iter()
+            .zip(["weapon_ak47", "AK47", "  weapon_AK47  "])
+        {
+            row["weapon"] = serde_json::json!(spelling);
+        }
+        out.start_file("kills.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
+    out.finish().unwrap();
 }

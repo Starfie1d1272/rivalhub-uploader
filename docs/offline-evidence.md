@@ -17,8 +17,9 @@ verification of the original DEM.
 The adapter orients observed teams for the official slots and projects
 DAK's combat, utility, economy, and equipment facts. It only aggregates the
 legacy V1 counters absent from the analysis contract. It preserves raw kill
-weapon spellings and checks the breakdown against DAK's weapon totals. An
-unrepresentable mismatch is rejected instead of rewriting source facts.
+weapon spellings for the site's breakdown, and checks DAK's weapon totals
+separately against its per-kill normalized identities. A conservation
+mismatch is rejected instead of rewriting source facts.
 Absent optional fields stay absent or null as defined by V1. QA counts stay
 visible; the optional diagnostics extension is not emitted.
 
@@ -31,6 +32,9 @@ visible; the optional diagnostics extension is not emitted.
   accepted the reversed public 3.0 fixture through the Windows CLI: 23 rounds,
   ten participants, 230 player-rounds. The legacy JavaScript encoder matched
   the Rust request SHA-256 `cd8425205aa727cbd9e873f4175c22e512371add8b504a97e39a1bbf681f7fb2`.
+- A derived test copy of the public ZIP varies three existing enemy-kill raw
+  spellings (prefix, case, and spaces). The V1 parser accepted all three
+  separate raw summary keys; DAK's canonical counts were still conserved.
 - A locally authorized 3.2 export from actual cs2df/6.2.0 also passed the same
   offline parser and digest probe. The source and payload stayed local.
 - For that one public ZIP, the old official `uploader-v1.0.1` and old main

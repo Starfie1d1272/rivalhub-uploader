@@ -347,6 +347,15 @@ fn project_events(facts: &FullFacts) -> Result<EventProjection, MaterializeError
     let bad = MaterializeError::IncompleteEventFacts;
     let mut kills = Vec::with_capacity(combat.kills.len());
     let mut raw_weapon_counts = BTreeMap::<(usize, &str), (u32, u32)>::new();
+    let mut normalized_counts = BTreeMap::<(usize, &str), (u32, u32)>::new();
+    let mut rich_by_index: BTreeMap<_, _> = facts
+        .rich_kills
+        .iter()
+        .map(|row| (row.reference.index, row))
+        .collect();
+    if rich_by_index.len() != facts.rich_kills.len() {
+        return Err(MaterializeError::IncompleteEventFacts);
+    }
     let mut ordered = combat.kills.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|row| row.reference.index); // Keep source order, not DAK's analytic tick ordering.
     for k in ordered {
@@ -356,44 +365,54 @@ fn project_events(facts: &FullFacts) -> Result<EventProjection, MaterializeError
         if k.raw_weapon.trim().is_empty() {
             return Err(bad);
         }
+        let rich = rich_by_index
+            .remove(&k.reference.index)
+            .filter(|row| row.reference == k.reference && row.weapon.raw == k.raw_weapon)
+            .ok_or(bad)?;
         if k.enemy_kill {
-            let row = raw_weapon_counts
-                .entry((k.killer_index.ok_or(bad)?, &k.raw_weapon))
+            let player_index = k.killer_index.ok_or(bad)?;
+            let raw = raw_weapon_counts
+                .entry((player_index, k.raw_weapon.as_str()))
                 .or_default();
-            row.0 += 1;
-            row.1 += u32::from(k.headshot);
+            let normalized = normalized_counts
+                .entry((player_index, rich.weapon.weapon.as_str()))
+                .or_default();
+            for row in [raw, normalized] {
+                row.0 += 1;
+                row.1 += u32::from(k.headshot);
+            }
         }
         kills.push(json!({
             "roundSeq": k.reference.round_seq, "tick": tick, "killerSteamId64": killer,
             "victimSteamId64": victim, "weapon": k.raw_weapon, "headshot": k.headshot,
         }));
     }
-    // V1 cross-checks source weapon spellings against the summary. Use the
-    // DAK weapon totals and fail closed if the alias normalization would make
-    // the raw source and the summary non-conserving.
-    let mut weapons = Vec::with_capacity(facts.player_weapons.len());
-    for (player_index, _) in combat.players.iter().enumerate() {
-        let mut rows = facts
-            .player_weapons
-            .iter()
-            .filter(|w| w.player_index == player_index)
-            .collect::<Vec<_>>();
-        rows.sort_by(|a, b| a.weapon.cmp(&b.weapon));
-        for w in rows {
-            if raw_weapon_counts.remove(&(w.player_index, w.weapon.as_str()))
-                != Some((w.counts.kills, w.counts.headshot_kills))
-            {
-                return Err(MaterializeError::WeaponConservationFailed);
-            }
-            weapons.push(
-                json!({"steamId64":steam(combat,w.player_index)?, "weapon": w.weapon,
-                "kills": w.counts.kills, "headshotKills": w.counts.headshot_kills}),
-            );
+    if !rich_by_index.is_empty() {
+        return Err(MaterializeError::IncompleteEventFacts);
+    }
+    // Compare the analyzer's canonical weapon totals to its own per-kill
+    // normalized identity, not to the distinct raw keys accepted by V1.
+    for row in &facts.player_weapons {
+        if normalized_counts.remove(&(row.player_index, row.weapon.as_str()))
+            != Some((row.counts.kills, row.counts.headshot_kills))
+        {
+            return Err(MaterializeError::WeaponConservationFailed);
         }
     }
-    if !raw_weapon_counts.is_empty() {
+    if !normalized_counts.is_empty() {
         return Err(MaterializeError::WeaponConservationFailed);
     }
+    // RivalHub itself validates the exact raw weapon breakdown. Keep raw keys
+    // separate, even when multiple raw spellings normalize to one analyzer key.
+    let weapons: Vec<_> = raw_weapon_counts
+        .into_iter()
+        .map(|((player_index, weapon), (kills, headshot_kills))| {
+            Ok(
+                json!({"steamId64": steam(combat,player_index)?, "weapon": weapon,
+                "kills": kills, "headshotKills": headshot_kills}),
+            )
+        })
+        .collect::<Result<_, MaterializeError>>()?;
 
     let mut objectives = Vec::new();
     let mut ordered = facts.objectives.iter().collect::<Vec<_>>();
