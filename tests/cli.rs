@@ -215,6 +215,23 @@ fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
     assert_eq!(call("cleanup", true, 4)["code"], "JOB_BUSY");
     drop(lock);
 
+    // A different job's operation on this origin/map shares this lock.
+    let map_lock = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .read(true)
+        .open(claim.with_extension("lock"))
+        .unwrap();
+    map_lock.try_lock().unwrap();
+    assert_eq!(
+        call("cleanup", false, 0)["report"]["disposition"],
+        "eligible"
+    );
+    assert_eq!(call("cleanup", true, 4)["code"], "JOB_BUSY");
+    assert!(!intent_path.exists());
+    assert_eq!(fs::read(&zip).unwrap(), owned);
+    drop(map_lock);
+
     let alternate = vec![b'!'; owned.len()];
     fs::write(&zip, &alternate).unwrap();
     assert_eq!(

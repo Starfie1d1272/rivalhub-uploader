@@ -72,7 +72,8 @@ rivalhub-uploader cleanup JOB_ID --job-root JOBS --apply --json
 第一条只预览。第二条只处理指定作业目录内的 `map.zip`：本地记录必须显示
 当前 Evidence 已同步，且收到 `current/1` 回执，回执中的 import、ZIP 摘要和
 大小必须一致；状态文件最后一次写入满 7 天，且该站点和地图不存在未解除的
-提交占用。清理前会锁定作业并重新核对 ZIP 的实际摘要和大小。网站仅显示
+提交占用。清理前会锁定作业和同一站点的目标图，并重新核对 ZIP 的实际摘要和大小。
+对同一个 JOBS 目录进行写操作时使用同一候选版本。网站仅显示
 「已有归档」不能证明它保存的是这份 ZIP。
 
 报告 `rivalhub-uploader-job-cleanup/1` 会给出归档大小、可清理时间（已满足

@@ -1,11 +1,12 @@
 //! Explicit retention for locally owned copies with exact, durable receipts.
 use super::{
-    JobError, JobStore, PreparedJob, hash_reader, is_link, read_private,
+    JobError, JobStore, PreparedJob,
+    claim::TargetClaim,
+    hash_reader, is_link, read_job_bytes, read_private,
     state::{
-        ArchiveProgress, CurrentEvidence, EvidenceProgress, JobState, StateError, read_state,
-        state_lock,
+        ArchiveProgress, CurrentEvidence, EvidenceProgress, JobState, MAX_STATE_BYTES, StateError,
+        parse_state, read_state,
     },
-    sync_directory,
 };
 use serde::Serialize;
 use std::{
@@ -68,12 +69,15 @@ fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>, JobError> {
 }
 
 pub(super) fn has_cleanup_intent(job: &PreparedJob) -> Result<bool, JobError> {
-    let path = directory(job).join(INTENT);
-    if regular_metadata(&path)?.is_none() {
-        return Ok(false);
-    }
+    has_intent(Artifacts::from_job(job), job)
+}
+
+fn has_intent(files: Artifacts<'_>, job: &PreparedJob) -> Result<bool, JobError> {
     let expected = intent(job);
-    if read_private(&path, expected.len() as u64)? != expected {
+    let Some(bytes) = files.read(INTENT, expected.len() as u64)? else {
+        return Ok(false);
+    };
+    if bytes != expected {
         return Err(JobError::Integrity);
     }
     Ok(true)
@@ -93,14 +97,18 @@ fn recorded_complete(state: &JobState) -> bool {
         if receipt.precondition.as_deref() == Some("current/1"))
 }
 
-fn recorded_archive(job: &PreparedJob, state: &JobState) -> Result<LocalArchive, JobError> {
-    if !has_cleanup_intent(job)? {
+fn recorded_archive(
+    files: Artifacts<'_>,
+    job: &PreparedJob,
+    state: &JobState,
+) -> Result<LocalArchive, JobError> {
+    if !has_intent(files, job)? {
         return Ok(LocalArchive::Retained);
     }
     if !recorded_complete(state) {
         return Err(JobError::Integrity);
     }
-    Ok(if regular_metadata(&job.archive)?.is_some() {
+    Ok(if files.metadata(ZIP)?.is_some() {
         LocalArchive::CleanupPending
     } else {
         LocalArchive::Pruned
@@ -110,7 +118,7 @@ fn recorded_archive(job: &PreparedJob, state: &JobState) -> Result<LocalArchive,
 pub(super) fn status(store: &JobStore, id: &str) -> Result<(PreparedJob, JobState), StateError> {
     let mut job = store.read_job(id, None)?;
     let state = read_state(&job, directory(&job))?;
-    job.local_archive = recorded_archive(&job, &state)?;
+    job.local_archive = recorded_archive(Artifacts::from_job(&job), &job, &state)?;
     if job.local_archive != LocalArchive::Retained {
         return Ok((job, state));
     }
@@ -121,7 +129,7 @@ pub(super) fn status(store: &JobStore, id: &str) -> Result<(PreparedJob, JobStat
         Err(error) => {
             let mut job = store.read_job(id, None)?;
             let state = read_state(&job, directory(&job))?;
-            job.local_archive = recorded_archive(&job, &state)?;
+            job.local_archive = recorded_archive(Artifacts::from_job(&job), &job, &state)?;
             if job.local_archive == LocalArchive::Retained {
                 return Err(error.into());
             }
@@ -143,7 +151,7 @@ impl JobStore {
         now: SystemTime,
     ) -> Result<CleanupReport, StateError> {
         let job = self.read_job(id, None)?;
-        let report = self.plan_cleanup(&job, now)?;
+        let report = self.plan_cleanup(&job, now, Artifacts::from_job(&job), None)?;
         if !apply
             || !matches!(
                 report.disposition,
@@ -154,9 +162,20 @@ impl JobStore {
         }
 
         let guard = OwnedDirectory::open(&self.root, id)?;
-        let _lock = state_lock(directory(&job), false)?;
-        let job = self.read_job(id, None)?;
-        let mut report = self.plan_cleanup(&job, now)?;
+        let _lock = guard.state_lock()?;
+        let files = Artifacts {
+            path: directory(&job),
+            owned: Some(&guard),
+        };
+        guard.check_location(&self.root, id)?;
+        let job = JobStore::read_job_with(id, None, files.path, |name, limit| {
+            files.read(name, limit)?.ok_or(JobError::Integrity)
+        })?;
+        let claim = self.lock_claim(
+            &job.manifest.binding.site_origin,
+            &job.manifest.match_map_id,
+        )?;
+        let mut report = self.plan_cleanup(&job, now, files, Some(&claim))?;
         if !matches!(
             report.disposition,
             Disposition::Eligible | Disposition::CleanupPending
@@ -168,21 +187,15 @@ impl JobStore {
         if digest != job.manifest.archive_sha256 || bytes != job.manifest.archive_bytes {
             return Err(StateError::Integrity);
         }
+        guard.check_location(&self.root, id)?;
         if report.disposition == Disposition::Eligible {
-            let dir = directory(&job);
-            let mut temp = tempfile::Builder::new()
-                .prefix(".cleanup-")
-                .tempfile_in(dir)
-                .map_err(|_| StateError::Storage)?;
-            temp.write_all(&intent(&job))
-                .and_then(|_| temp.as_file().sync_all())
-                .map_err(|_| StateError::Storage)?;
-            persist_intent(temp, &dir.join(INTENT))?;
+            guard.persist_intent(&intent(&job))?;
         }
         // Also cover a restart after publication but before the directory sync.
-        sync_directory(directory(&job))?;
+        guard.sync()?;
+        guard.check_location(&self.root, id)?;
         guard.remove_archive(archive)?;
-        sync_directory(directory(&job))?;
+        guard.sync()?;
         report.disposition = Disposition::Pruned;
         report.reclaimed_bytes = bytes;
         Ok(report)
@@ -192,9 +205,12 @@ impl JobStore {
         &self,
         job: &PreparedJob,
         now: SystemTime,
+        files: Artifacts<'_>,
+        locked_claim: Option<&TargetClaim>,
     ) -> Result<CleanupReport, StateError> {
-        let state = read_state(job, directory(job))?;
-        let local = recorded_archive(job, &state)?;
+        let bytes = files.read("state.json", MAX_STATE_BYTES)?;
+        let state = parse_state(job, bytes.as_deref())?;
+        let local = recorded_archive(files, job, &state)?;
         let mut report = CleanupReport {
             disposition: Disposition::RecoveryRequired,
             eligible_at_unix: None,
@@ -209,16 +225,19 @@ impl JobStore {
             return Ok(report);
         }
         // Do not resolve, age out, or remove even an apparently stale claim.
-        match self.check_claim(
-            &job.manifest.binding.site_origin,
-            &job.manifest.match_map_id,
-            None,
-        ) {
+        let claim = match locked_claim {
+            Some(claim) => claim.check(None),
+            None => self.inspect_claim(
+                &job.manifest.binding.site_origin,
+                &job.manifest.match_map_id,
+            ),
+        };
+        match claim {
             Ok(()) => {}
             Err(StateError::EarlierEvidence(_)) => return Ok(report),
             Err(error) => return Err(error),
         }
-        let archive = regular_metadata(&job.archive)?.ok_or(StateError::Integrity)?;
+        let archive = files.metadata(ZIP)?.ok_or(StateError::Integrity)?;
         if !(1..=crate::auth::MAX_ARCHIVE_BYTES as u64).contains(&job.manifest.archive_bytes)
             || archive.len() != job.manifest.archive_bytes
         {
@@ -228,7 +247,8 @@ impl JobStore {
             report.disposition = Disposition::CleanupPending;
             return Ok(report);
         }
-        let modified = regular_metadata(&directory(job).join("state.json"))?
+        let modified = files
+            .metadata("state.json")?
             .ok_or(StateError::Integrity)?
             .modified()
             .map_err(|_| StateError::Storage)?;
@@ -250,15 +270,8 @@ impl JobStore {
     }
 }
 
-#[cfg(unix)]
-fn persist_intent(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), StateError> {
-    temp.persist_noclobber(target)
-        .map_err(|_| StateError::Storage)?;
-    Ok(())
-}
-
 #[cfg(windows)]
-fn persist_intent(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), StateError> {
+fn persist_windows_intent(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), StateError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileAttributesW,
@@ -285,10 +298,53 @@ fn persist_intent(temp: tempfile::NamedTempFile, target: &Path) -> Result<(), St
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Artifacts<'a> {
+    path: &'a Path,
+    owned: Option<&'a OwnedDirectory>,
+}
+
+impl<'a> Artifacts<'a> {
+    fn from_job(job: &'a PreparedJob) -> Self {
+        Self {
+            path: directory(job),
+            owned: None,
+        }
+    }
+
+    fn metadata(&self, name: &str) -> Result<Option<fs::Metadata>, JobError> {
+        match self.owned {
+            Some(guard) => guard
+                .file(name)?
+                .map(|file| file.metadata().map_err(|_| JobError::Integrity))
+                .transpose(),
+            None => regular_metadata(&self.path.join(name)),
+        }
+    }
+
+    fn read(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, JobError> {
+        match self.owned {
+            Some(guard) => guard
+                .file(name)?
+                .map(|file| read_job_bytes(file, limit))
+                .transpose(),
+            None => {
+                let path = self.path.join(name);
+                if regular_metadata(&path)?.is_none() {
+                    return Ok(None);
+                }
+                read_private(&path, limit).map(Some)
+            }
+        }
+    }
+}
+
 // Final unlink is relative to the opened job directory on Unix, and by an
 // exclusive file handle on Windows. The private store is not a trust boundary
 // against someone who already has arbitrary write access as the same user.
 struct OwnedDirectory {
+    #[cfg(unix)]
+    root: File,
     #[cfg(unix)]
     job: File,
     #[cfg(windows)]
@@ -319,19 +375,107 @@ impl OwnedDirectory {
         }
         let job = openat(&dir, id, flags, Mode::empty()).map_err(|_| StateError::Integrity)?;
         Ok(Self {
+            root: File::from(dir),
             job: File::from(job),
         })
     }
 
-    fn open_archive(&self) -> Result<File, StateError> {
-        use rustix::fs::{Mode, OFlags, openat};
+    fn check_location(&self, root: &Path, id: &str) -> Result<(), StateError> {
+        use rustix::fs::fstat;
+        let current = Self::open(root, id)?;
+        for (held, named) in [(&self.root, &current.root), (&self.job, &current.job)] {
+            let held = fstat(held).map_err(|_| StateError::Integrity)?;
+            let named = fstat(named).map_err(|_| StateError::Integrity)?;
+            if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+                return Err(StateError::Integrity);
+            }
+        }
+        Ok(())
+    }
+
+    fn file(&self, name: &str) -> Result<Option<File>, JobError> {
+        use rustix::{
+            fs::{Mode, OFlags, openat},
+            io::Errno,
+        };
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let file = File::from(
-            openat(&self.job, ZIP, flags, Mode::empty()).map_err(|_| StateError::Integrity)?,
+        let file = match openat(&self.job, name, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(JobError::Integrity),
+        };
+        if !file.metadata().map_err(|_| JobError::Integrity)?.is_file() {
+            return Err(JobError::Integrity);
+        }
+        Ok(Some(file))
+    }
+
+    fn state_lock(&self) -> Result<File, StateError> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let lock = File::from(
+            openat(&self.job, "state.lock", flags, Mode::empty())
+                .map_err(|_| StateError::Integrity)?,
         );
+        if !lock
+            .metadata()
+            .map_err(|_| StateError::Integrity)?
+            .is_file()
+        {
+            return Err(StateError::Integrity);
+        }
+        lock.try_lock().map_err(|_| StateError::Busy)?;
+        Ok(lock)
+    }
+
+    fn persist_intent(&self, bytes: &[u8]) -> Result<(), StateError> {
+        use rustix::{
+            fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat},
+            io::Errno,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        for _ in 0..16 {
+            let name = format!(
+                ".cleanup-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut file = match openat(&self.job, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                Ok(file) => File::from(file),
+                Err(Errno::EXIST) => continue,
+                Err(_) => return Err(StateError::Storage),
+            };
+            let result = file
+                .write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .and_then(|_| {
+                    linkat(
+                        &self.job,
+                        name.as_str(),
+                        &self.job,
+                        INTENT,
+                        AtFlags::empty(),
+                    )
+                    .map_err(io::Error::from)
+                });
+            // Both the publication and staging cleanup use the same held
+            // directory. No name is overwritten.
+            let _ = unlinkat(&self.job, name.as_str(), AtFlags::empty());
+            return result.map_err(|_| StateError::Storage);
+        }
+        Err(StateError::Storage)
+    }
+
+    fn sync(&self) -> Result<(), StateError> {
+        self.job.sync_all().map_err(|_| StateError::Storage)
+    }
+
+    fn open_archive(&self) -> Result<File, StateError> {
         use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().map_err(|_| StateError::Integrity)?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
+        let file = self.file(ZIP)?.ok_or(StateError::Integrity)?;
+        if file.metadata().map_err(|_| StateError::Integrity)?.nlink() != 1 {
             return Err(StateError::Integrity);
         }
         Ok(file)
@@ -400,6 +544,54 @@ impl OwnedDirectory {
         })
     }
 
+    fn check_location(&self, root: &Path, id: &str) -> Result<(), StateError> {
+        if !handle_at(&self._root, root) || !handle_at(&self._job, &root.join(id)) {
+            return Err(StateError::Integrity);
+        }
+        Ok(())
+    }
+
+    fn file(&self, name: &str) -> Result<Option<File>, JobError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let path = self.path.join(name);
+        let file = match File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(JobError::Integrity),
+        };
+        let metadata = file.metadata().map_err(|_| JobError::Integrity)?;
+        if !metadata.is_file() || is_link(&metadata) || !handle_at(&file, &path) {
+            return Err(JobError::Integrity);
+        }
+        Ok(Some(file))
+    }
+
+    fn state_lock(&self) -> Result<File, StateError> {
+        super::state::lock_file(&self.path.join("state.lock"), false)
+    }
+
+    fn persist_intent(&self, bytes: &[u8]) -> Result<(), StateError> {
+        let mut temp = tempfile::Builder::new()
+            .prefix(".cleanup-")
+            .tempfile_in(&self.path)
+            .map_err(|_| StateError::Storage)?;
+        temp.write_all(bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| StateError::Storage)?;
+        persist_windows_intent(temp, &self.path.join(INTENT))
+    }
+
+    fn sync(&self) -> Result<(), StateError> {
+        // Same-volume marker publication waits for write-through on Windows.
+        // Windows does not support fsync on directory handles.
+        Ok(())
+    }
+
     fn open_archive(&self) -> Result<File, StateError> {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::{
@@ -452,5 +644,35 @@ impl OwnedDirectory {
         }
         drop(file);
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_the_same_owned_directory_for_apply() {
+        let temp = super::super::tests::test_root();
+        let root = temp.path().canonicalize().unwrap();
+        let id = "ab".repeat(32);
+        let chosen = root.join(&id);
+        let moved = root.join("moved");
+        fs::create_dir(&chosen).unwrap();
+        fs::write(chosen.join(ZIP), b"owned ZIP").unwrap();
+        let guard = OwnedDirectory::open(&root, &id).unwrap();
+        guard.check_location(&root, &id).unwrap();
+
+        fs::rename(&chosen, &moved).unwrap();
+        fs::create_dir(&chosen).unwrap();
+        fs::write(chosen.join(ZIP), b"replacement ZIP").unwrap();
+        assert!(matches!(
+            guard.check_location(&root, &id),
+            Err(StateError::Integrity)
+        ));
+        let mut held = guard.open_archive().unwrap();
+        assert_eq!(read_job_bytes(&mut held, 64).unwrap(), b"owned ZIP");
+        assert_eq!(fs::read(chosen.join(ZIP)).unwrap(), b"replacement ZIP");
+        assert_eq!(fs::read(moved.join(ZIP)).unwrap(), b"owned ZIP");
     }
 }

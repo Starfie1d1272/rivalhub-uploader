@@ -18,7 +18,7 @@ use std::{
 };
 
 pub const STATE_SCHEMA: &str = "rivalhub-uploader-job-state/1";
-const MAX_STATE_BYTES: u64 = 32 * 1024;
+pub(super) const MAX_STATE_BYTES: u64 = 32 * 1024;
 const MAX_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,13 +519,20 @@ impl LockedJob {
 pub(super) fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
     let path = directory.join("state.json");
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JobState::new(job)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return parse_state(job, None),
         Err(_) => return Err(StateError::Storage),
         Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
         _ => {}
     }
     let bytes = read_private(&path, MAX_STATE_BYTES)?;
-    let state: JobState = serde_json::from_slice(&bytes).map_err(|_| StateError::Integrity)?;
+    parse_state(job, Some(&bytes))
+}
+
+pub(super) fn parse_state(job: &PreparedJob, bytes: Option<&[u8]>) -> Result<JobState, StateError> {
+    let Some(bytes) = bytes else {
+        return Ok(JobState::new(job));
+    };
+    let state: JobState = serde_json::from_slice(bytes).map_err(|_| StateError::Integrity)?;
     if !state.valid_for(job)
         || serde_json::to_vec(&state).map_err(|_| StateError::Integrity)? != bytes
     {
@@ -534,9 +541,8 @@ pub(super) fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState
     Ok(state)
 }
 
-pub(super) fn state_lock(directory: &Path, create: bool) -> Result<File, StateError> {
-    let path = directory.join("state.lock");
-    match fs::symlink_metadata(&path) {
+pub(super) fn lock_file(path: &Path, create: bool) -> Result<File, StateError> {
+    match fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
         _ => {}
@@ -564,7 +570,7 @@ impl JobStore {
             .parent()
             .ok_or(StateError::Integrity)?
             .to_path_buf();
-        let lock = state_lock(&directory, true)?;
+        let lock = lock_file(&directory.join("state.lock"), true)?;
         let job = job.verify_recoverable_archive(true)?;
         let state = read_state(&job, &directory)?;
         Ok(LockedJob {

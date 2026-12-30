@@ -363,7 +363,17 @@ impl JobStore {
         if !metadata.is_dir() || is_link(&metadata) {
             return Err(JobError::Integrity);
         }
-        let header = read_private(&directory.join("job.json"), MAX_MANIFEST_BYTES)?;
+        let read = |name: &str, limit| read_private(&directory.join(name), limit);
+        Self::read_job_with(id, expected, &directory, read)
+    }
+
+    fn read_job_with(
+        id: &str,
+        expected: Option<&JobBinding>,
+        directory: &Path,
+        read: impl Fn(&str, u64) -> Result<Vec<u8>, JobError>,
+    ) -> Result<PreparedJob, JobError> {
+        let header = read("job.json", MAX_MANIFEST_BYTES)?;
         if hash(&header) != id {
             return Err(JobError::Integrity);
         }
@@ -390,7 +400,7 @@ impl JobStore {
             }
             (existing.target.clone(), None)
         } else {
-            let body = read_private(&directory.join("request.json"), MAX_REQUEST_BYTES)?;
+            let body = read("request.json", MAX_REQUEST_BYTES)?;
             let (target, source, canonical) =
                 validate_request(&body).map_err(|_| JobError::Integrity)?;
             if source.demo != manifest.demo_sha256
@@ -539,8 +549,12 @@ fn assert_private_file(path: &Path, limit: u64) -> Result<File, JobError> {
 }
 
 fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, JobError> {
+    read_job_bytes(assert_private_file(path, limit)?, limit)
+}
+
+fn read_job_bytes(reader: impl Read, limit: u64) -> Result<Vec<u8>, JobError> {
     let mut bytes = Vec::new();
-    assert_private_file(path, limit)?
+    reader
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| JobError::Integrity)?;

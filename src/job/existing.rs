@@ -144,7 +144,7 @@ impl JobStore {
             site_origin: client.binding().origin.clone(),
             pairing_id: client.binding().pairing_id.clone(),
         };
-        self.check_claim(&binding.site_origin, &target.match_map_id, None)?;
+        self.inspect_claim(&binding.site_origin, &target.match_map_id)?;
         let job = match (import_id, demo_sha256, demo_status) {
             (None, None, "finished_pending_demo") => {
                 let map = if let Some(program) = program {
