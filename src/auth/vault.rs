@@ -55,12 +55,33 @@ fn credential_names(site: &Site, item: Item) -> (&'static str, String) {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn entry(site: &Site, item: Item) -> Result<keyring::Entry, AuthError> {
+fn entry(site: &Site, item: Item) -> Result<keyring_core::Entry, AuthError> {
     let (service, account) = credential_names(site, item);
+    entry_for(service, &account)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn entry_for(service: &str, account: &str) -> Result<keyring_core::Entry, AuthError> {
+    use std::sync::Arc;
     #[cfg(target_os = "windows")]
-    let entry = keyring::Entry::new_with_target(&format!("{service}:{account}"), service, &account);
+    let store: Arc<keyring_core::CredentialStore> =
+        windows_native_keyring_store::Store::new().map_err(|_| AuthError::CredentialUnavailable)?;
     #[cfg(target_os = "macos")]
-    let entry = keyring::Entry::new(service, &account);
+    let store: Arc<keyring_core::CredentialStore> =
+        apple_native_keyring_store::keychain::Store::new()
+            .map_err(|_| AuthError::CredentialUnavailable)?;
+    #[cfg(target_os = "windows")]
+    let entry = keyring_core::Entry::new_in_store_with_modifiers(
+        &store,
+        service,
+        account,
+        &std::collections::HashMap::from([
+            ("target", format!("{service}:{account}").as_str()),
+            ("persistence", "Local"),
+        ]),
+    );
+    #[cfg(target_os = "macos")]
+    let entry = keyring_core::Entry::new_in_store(&store, service, account);
     entry.map_err(|_| AuthError::CredentialUnavailable)
 }
 
@@ -69,7 +90,7 @@ impl Vault for NativeVault {
     fn read(&self, site: &Site, item: Item) -> Result<Option<String>, AuthError> {
         match entry(site, item)?.get_password() {
             Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(_) => Err(AuthError::CredentialUnavailable),
         }
     }
@@ -87,7 +108,7 @@ impl Vault for NativeVault {
     }
     fn remove(&self, site: &Site, item: Item) -> Result<(), AuthError> {
         match entry(site, item)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(_) => Err(AuthError::CredentialUnavailable),
         }
     }
@@ -106,22 +127,33 @@ impl Vault for NativeVault {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 fn windows_names(site: &Site, item: Item) -> (Vec<u16>, Vec<u16>) {
     let (service, account) = credential_names(site, item);
+    windows_names_for(service, &account)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_names_for(service: &str, account: &str) -> (Vec<u16>, Vec<u16>) {
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect();
-    (wide(&format!("{service}:{account}")), wide(&account))
+    (wide(&format!("{service}:{account}")), wide(account))
 }
 
 #[cfg(target_os = "windows")]
 fn windows_write(site: &Site, item: Item, value: &str) -> Result<(), AuthError> {
+    let (service, account) = credential_names(site, item);
+    windows_write_for(service, &account, value)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_write_for(service: &str, account: &str, value: &str) -> Result<(), AuthError> {
     use windows_sys::Win32::Security::Credentials::{
         CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
         CredWriteW,
     };
     use zeroize::Zeroizing;
 
-    let (mut name, mut account) = windows_names(site, item);
+    let (mut name, mut account) = windows_names_for(service, account);
     // Legacy Windows items store length-delimited UTF-16LE without a NUL.
     let mut blob: Zeroizing<Vec<u8>> =
         Zeroizing::new(value.encode_utf16().flat_map(u16::to_le_bytes).collect());
@@ -183,4 +215,77 @@ pub(super) fn mutation_lock() -> Result<std::fs::File, AuthError> {
         .map_err(|_| AuthError::CredentialUnavailable)?;
     file.try_lock().map_err(|_| AuthError::CredentialBusy)?;
     Ok(file)
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+#[test]
+#[ignore = "uses unique synthetic entries in the native credential store"]
+fn native_credential_compatibility() {
+    let unique = tempfile::tempdir().unwrap();
+    let name = unique.path().file_name().unwrap().to_str().unwrap();
+    let service = format!("com.starfie1d.rivalhub-uploader.synthetic-migration.{name}");
+    let account = fingerprint(name);
+    #[cfg(target_os = "windows")]
+    let old =
+        keyring_legacy::Entry::new_with_target(&format!("{service}:{account}"), &service, &account)
+            .unwrap();
+    #[cfg(target_os = "macos")]
+    let old = keyring_legacy::Entry::new(&service, &account).unwrap();
+    let new = entry_for(&service, &account).unwrap();
+    assert!(matches!(
+        old.get_password(),
+        Err(keyring_legacy::Error::NoEntry)
+    ));
+    assert!(matches!(
+        new.get_password(),
+        Err(keyring_core::Error::NoEntry)
+    ));
+    struct Cleanup(keyring_legacy::Entry);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.delete_credential();
+        }
+    }
+    let old = Cleanup(old);
+    let old_value = "synthetic-old-凭据-🔑";
+    let new_value = "synthetic-new-凭据-🔒";
+    old.0.set_password(old_value).unwrap();
+    assert_eq!(new.get_password().unwrap(), old_value);
+    new.delete_credential().unwrap();
+    assert!(matches!(
+        old.0.get_password(),
+        Err(keyring_legacy::Error::NoEntry)
+    ));
+    #[cfg(target_os = "windows")]
+    windows_write_for(&service, &account, new_value).unwrap();
+    #[cfg(target_os = "macos")]
+    new.set_password(new_value).unwrap();
+    assert_eq!(old.0.get_password().unwrap(), new_value);
+    #[cfg(target_os = "windows")]
+    {
+        let attrs = new.get_attributes().unwrap();
+        assert_eq!(
+            attrs.get("target_name"),
+            Some(&format!("{service}:{account}"))
+        );
+        assert_eq!(
+            attrs
+                .get("persistence")
+                .map(|value| value.to_ascii_lowercase())
+                .as_deref(),
+            Some("local")
+        );
+        assert_eq!(
+            new.get_secret().unwrap(),
+            new_value
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+    old.0.delete_credential().unwrap();
+    assert!(matches!(
+        new.get_password(),
+        Err(keyring_core::Error::NoEntry)
+    ));
 }

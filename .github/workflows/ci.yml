@@ -77,6 +77,9 @@ jobs:
           cargo test --lib --locked live_prepare_existing_import -- --ignored
           cargo test --lib --locked desktop_preview -- --ignored
           cargo test --lib --locked cancelled_mutations_reopen_receipts -- --ignored
+      - name: Verify native credential compatibility
+        if: matrix.kind == 'cli' && matrix.os != 'ubuntu-24.04'
+        run: cargo test --lib --locked native_credential_compatibility -- --ignored
       - name: Verify the official native exporter
         if: matrix.kind == 'cli'
         shell: bash
