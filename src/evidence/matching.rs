@@ -172,16 +172,72 @@ pub struct Selection<'a> {
 
 type MemberIndex<'a> = BTreeMap<&'a str, Vec<&'a RosterMember>>;
 
-fn event_index(event: &Event) -> MemberIndex<'_> {
-    let mut index: MemberIndex<'_> = BTreeMap::new();
+type MemberIdentity<'a> = (&'a str, &'a str, &'a str);
+
+fn identity(member: &RosterMember) -> MemberIdentity<'_> {
+    (
+        &member.entry_id,
+        &member.user_id,
+        &member.event_roster_member_id,
+    )
+}
+
+#[derive(Default)]
+struct EventIndex<'a> {
+    primary: MemberIndex<'a>,
+    by_identity: BTreeMap<MemberIdentity<'a>, Vec<&'a RosterMember>>,
+}
+
+fn event_index(event: &Event) -> EventIndex<'_> {
+    let mut index = EventIndex::default();
     for team in &event.teams {
         for member in &team.players {
             if team.key == member.entry_id {
-                index.entry(&member.steam_id64).or_default().push(member);
+                index
+                    .primary
+                    .entry(&member.steam_id64)
+                    .or_default()
+                    .push(member);
+                index
+                    .by_identity
+                    .entry(identity(member))
+                    .or_default()
+                    .push(member);
             }
         }
     }
     index
+}
+
+fn candidate_member<'a>(
+    index: &EventIndex<'a>,
+    steam: &str,
+    starters: Option<&[&RosterMember]>,
+) -> Result<Option<&'a RosterMember>, ()> {
+    let primary = match index.primary.get(steam).map(Vec::as_slice) {
+        Some([member]) => Some(*member),
+        Some(_) => return Err(()),
+        None => None,
+    };
+    let Some(starters) = starters else {
+        return Ok(primary);
+    };
+    let [starter] = starters else {
+        return Err(());
+    };
+    // The projected match starter is keyed by the actual gameplay Steam64.
+    // EventRoster reports the primary account. Join on the stable three
+    // website IDs and detect any collision with another primary account.
+    let actual = match index.by_identity.get(&identity(starter)).map(Vec::as_slice) {
+        Some([member]) => Some(*member),
+        Some(_) => return Err(()),
+        None => None,
+    };
+    if primary.is_some_and(|member| actual.is_none_or(|found| identity(found) != identity(member)))
+    {
+        return Err(());
+    }
+    Ok(actual)
 }
 
 fn orientation(left: &str, right: &str, target: &Target) -> Option<Direction> {
@@ -194,23 +250,33 @@ fn orientation(left: &str, right: &str, target: &Target) -> Option<Direction> {
     }
 }
 
-fn inspect_candidate(
-    demo: &ObservedMap,
-    index: &MemberIndex<'_>,
-    series: &Series,
-    map: &WebsiteMap,
-) -> Candidate {
+fn inspect_candidate(demo: &ObservedMap, index: &EventIndex<'_>, map: &WebsiteMap) -> Candidate {
+    let mut starters: MemberIndex<'_> = BTreeMap::new();
+    for member in map.lineup.iter().filter(|m| m.is_starter) {
+        starters.entry(&member.steam_id64).or_default().push(member);
+    }
+    let identities = demo
+        .players
+        .iter()
+        .map(|player| {
+            candidate_member(
+                index,
+                &player.steam_id64,
+                starters.get(player.steam_id64.as_str()).map(Vec::as_slice),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut entries: [BTreeSet<&str>; 2] = Default::default();
     let mut resolved_count = [0; 2];
     let mut conflict = false;
-    for player in &demo.players {
-        match index.get(player.steam_id64.as_str()).map(Vec::as_slice) {
-            Some([member]) => {
+    for (player, member) in demo.players.iter().zip(&identities) {
+        match member {
+            Ok(Some(member)) => {
                 entries[player.team.index()].insert(&member.entry_id);
                 resolved_count[player.team.index()] += 1;
             }
-            Some(_) => conflict = true,
-            None => {}
+            Err(()) => conflict = true,
+            Ok(None) => {}
         }
     }
     let event_roster_overlap = resolved_count.iter().sum();
@@ -230,10 +296,6 @@ fn inspect_candidate(
         }
     };
 
-    let mut starters: MemberIndex<'_> = BTreeMap::new();
-    for member in map.lineup.iter().filter(|m| m.is_starter) {
-        starters.entry(&member.steam_id64).or_default().push(member);
-    }
     let starter_overlap = demo
         .players
         .iter()
@@ -242,31 +304,26 @@ fn inspect_candidate(
         .into_iter()
         .filter(|id| starters.contains_key(id.as_str()))
         .count();
-    let participants: Vec<_> = demo
+    let mut participants: Vec<_> = demo
         .players
         .iter()
-        .map(|player| {
+        .zip(identities)
+        .map(|(player, member)| {
             let observed_team_key = direction.map(|d| d.team(player.team));
             let entry_id = match observed_team_key {
                 Some(Team::A) => Some(&map.target.entry_a_id),
                 Some(Team::B) => Some(&map.target.entry_b_id),
                 None => None,
             };
-            let resolution = match (
-                index.get(player.steam_id64.as_str()).map(Vec::as_slice),
-                starters.get(player.steam_id64.as_str()).map(Vec::as_slice),
-            ) {
-                (Some([known]), Some([actual]))
-                    if known.entry_id != actual.entry_id
-                        || known.user_id != actual.user_id
-                        || known.event_roster_member_id != actual.event_roster_member_id
-                        || entry_id.is_some_and(|entry| &known.entry_id != entry) =>
-                {
+            let resolution = match member {
+                Err(()) => Resolution::Conflict,
+                Ok(Some(known)) if entry_id.is_some_and(|entry| &known.entry_id != entry) => {
                     Resolution::Conflict
                 }
-                (Some([known]), Some([_]))
+                Ok(Some(known))
                     if direction.is_some()
-                        && valid_steam(&known.steam_id64)
+                        && starters.contains_key(player.steam_id64.as_str())
+                        && valid_steam(&player.steam_id64)
                         && valid_guid(&known.user_id)
                         && valid_guid(&known.event_roster_member_id) =>
                 {
@@ -276,8 +333,6 @@ fn inspect_candidate(
                         event_roster_member_id: known.event_roster_member_id.clone(),
                     }
                 }
-                (Some(members), _) if members.len() != 1 => Resolution::Conflict,
-                (_, Some(members)) if members.len() != 1 => Resolution::Conflict,
                 _ => Resolution::Unresolved,
             };
             Participant {
@@ -289,6 +344,24 @@ fn inspect_candidate(
         })
         .collect();
 
+    let duplicate_users = {
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for row in &participants {
+            if let Resolution::Matched { user_id, .. } = &row.resolution {
+                if !seen.insert(user_id) {
+                    duplicates.insert(user_id.clone());
+                }
+            }
+        }
+        duplicates
+    };
+    for row in &mut participants {
+        if matches!(&row.resolution, Resolution::Matched { user_id, .. } if duplicate_users.contains(user_id))
+        {
+            row.resolution = Resolution::Conflict;
+        }
+    }
     conflict |= participants
         .iter()
         .any(|p| p.resolution == Resolution::Conflict);
@@ -326,7 +399,7 @@ fn inspect_candidate(
             .zip(map.completed_at.as_deref().and_then(utc_day))
             .map(|(a, b)| a.abs_diff(b) <= 1),
         conflict,
-        finished: series.status == "finished" && map.completed_at.is_some(),
+        finished: map.completed_at.is_some() && map.score_a.is_some() && map.score_b.is_some(),
         demo_status: map.demo_status.clone(),
         import_id: map.import_id.clone(),
         has_archive: map.has_archive,
@@ -416,17 +489,35 @@ pub fn plan(demo: &ObservedMap, directory: &Directory, fixed: Option<Selection<'
         result.disposition = Disposition::DirectoryVersionUnsupported;
         return result;
     }
+    let duplicate_ids = {
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for map in directory
+            .events
+            .iter()
+            .flat_map(|e| &e.series)
+            .flat_map(|s| &s.maps)
+        {
+            if !seen.insert(&map.id) {
+                duplicates.insert(&map.id);
+            }
+        }
+        duplicates
+    };
     for event in &directory.events {
         let members = event_index(event);
-        for series in event.series.iter().filter(|s| {
-            !s.is_forfeit && matches!(s.status.as_str(), "scheduled" | "in_progress" | "finished")
-        }) {
+        for series in event
+            .series
+            .iter()
+            .filter(|s| matches!(s.status.as_str(), "scheduled" | "in_progress" | "finished"))
+        {
             for map in series
                 .maps
                 .iter()
                 .filter(|m| valid_target(demo, event, series, m))
             {
-                let candidate = inspect_candidate(demo, &members, series, map);
+                let mut candidate = inspect_candidate(demo, &members, map);
+                candidate.conflict |= duplicate_ids.contains(&map.id);
                 if candidate.has_signal() {
                     result.candidates.push(candidate);
                 }
@@ -440,16 +531,6 @@ pub fn plan(demo: &ObservedMap, directory: &Directory, fixed: Option<Selection<'
         (&a.target.match_map_id, &a.target.evidence_revision)
             .cmp(&(&b.target.match_map_id, &b.target.evidence_revision))
     });
-    let mut index = 0;
-    while index + 1 < result.candidates.len() {
-        if result.candidates[index].target.match_map_id
-            == result.candidates[index + 1].target.match_map_id
-        {
-            result.candidates[index].conflict = true;
-            result.candidates[index + 1].conflict = true;
-        }
-        index += 1;
-    }
     let candidates = &result.candidates;
     let (disposition, chosen) = if let Some(fixed) = fixed {
         let mut matched = candidates

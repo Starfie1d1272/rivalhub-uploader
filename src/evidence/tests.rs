@@ -189,3 +189,80 @@ fn hash_priority_requires_a_real_target_and_no_implicit_choice() {
         Disposition::NotFound
     );
 }
+
+#[test]
+fn completed_first_map_in_ongoing_best_of_three_uses_gameplay_alias() {
+    let mut snapshot = site();
+    let season = &mut snapshot["events"][0];
+    let series = &mut season["series"][0];
+    series["format"] = json!("bo3");
+    series["status"] = json!("in_progress");
+    series["completedAt"] = Value::Null;
+    series["maps"][0]["lineup"][0]["steamId64"] = json!("76561198000000098");
+    let demo = observed(&snapshot);
+    let result = plan_with(snapshot.clone(), &demo, None);
+    assert_eq!(result.disposition, Disposition::Selected);
+    let row = &result.candidates[0].participants[0];
+    assert_eq!(row.steam_id64, "76561198000000098");
+    assert!(
+        matches!(&row.resolution, Resolution::Matched { user_id, event_roster_member_id, .. }
+        if user_id == "20000000-0000-4000-8000-000000000001"
+        && event_roster_member_id == "30000000-0000-4000-8000-000000000001")
+    );
+    assert_ne!(
+        snapshot["events"][0]["teams"][0]["players"][0]["steamId64"],
+        row.steam_id64
+    );
+
+    // Distinct observed/gameplay accounts cannot bind to the same site user.
+    let season = &mut snapshot["events"][0];
+    let first_user = season["teams"][0]["players"][0]["userId"].clone();
+    season["teams"][0]["players"][1]["userId"] = first_user.clone();
+    season["series"][0]["maps"][0]["lineup"][1]["userId"] = first_user;
+    let result = plan_with(snapshot, &demo, None);
+    assert_eq!(result.disposition, Disposition::ConflictingTarget);
+    assert_eq!(
+        result.candidates[0].participants[0].resolution,
+        Resolution::Conflict
+    );
+    assert_eq!(
+        result.candidates[0].participants[1].resolution,
+        Resolution::Conflict
+    );
+}
+
+#[test]
+fn duplicate_id_remains_conflicting_even_if_one_row_fails_candidate_filters() {
+    let mut snapshot = site();
+    let demo = observed(&snapshot);
+    let mut malformed = snapshot["events"][0]["series"][0]["maps"][0].clone();
+    malformed["target"]["expectedMapName"] = json!("de_mirage");
+    snapshot["events"][0]["series"][0]["maps"]
+        .as_array_mut()
+        .unwrap()
+        .push(malformed);
+    let result = plan_with(snapshot, &demo, None);
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.disposition, Disposition::ConflictingTarget);
+}
+
+#[test]
+fn later_series_forfeit_does_not_disqualify_a_real_completed_map() {
+    let mut snapshot = site();
+    let demo = observed(&snapshot);
+    snapshot["events"][0]["series"][0]["isForfeit"] = json!(true);
+    assert_eq!(
+        plan_with(snapshot.clone(), &demo, None).disposition,
+        Disposition::Selected
+    );
+    snapshot["events"][0]["series"][0]["maps"][0]["completedAt"] = Value::Null;
+    assert_eq!(
+        plan_with(snapshot.clone(), &demo, None).disposition,
+        Disposition::NeedsReview
+    );
+    snapshot["events"][0]["series"][0]["status"] = json!("cancelled");
+    assert_eq!(
+        plan_with(snapshot, &demo, None).disposition,
+        Disposition::NotFound
+    );
+}

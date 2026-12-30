@@ -11,8 +11,11 @@ absent archive flag stays unknown. This command does not pair, contact the
 site, upload evidence, or write the input. Its result describes candidate
 selection, not upload consent or confirmation of official statistics.
 
-The plan checks each candidate against its own event roster and then the
-official MatchRoster starters. Ten unique Steam64 accounts must agree in
+The plan checks each candidate against its own event roster and the official
+MatchRoster starters. The gameplay Steam64 can be a verified website alias;
+the stable Entry, User and EventRoster member IDs connect both roster views.
+A completed map can be selected while its series is in progress or later
+forfeited, but cancelled series are excluded. Ten unique Steam64 accounts must agree in
 both directions for automatic selection. Names are display-only. Results
 include the MatchMap ID, evidence revision, orientation, participant
 resolutions, and why weaker candidates are reviewable. Matching scores or

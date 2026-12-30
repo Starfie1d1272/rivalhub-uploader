@@ -52,8 +52,6 @@ struct Series {
     id: String,
     stage_key: String,
     status: String,
-    #[serde(default)]
-    is_forfeit: bool,
     entry_a_id: String,
     entry_b_id: String,
     maps: Vec<WebsiteMap>,
