@@ -517,12 +517,14 @@ fn state_problem(command: &'static str, error: StateError) -> Outcome {
         }
         StateError::Auth(error) => return auth_outcome(command, error),
         StateError::Interrupted => return cancellation(command, "prepare", "retry_input"),
-        StateError::EarlierEvidence(id) => {
+        StateError::EarlierEvidence(id) | StateError::StaleEvidence(id) => {
+            let stale = matches!(error, StateError::StaleEvidence(_));
             return (
-                json!({"command":command,"status":"pending",
-            "code":"EARLIER_EVIDENCE_UNRESOLVED","stage":"reconcile","retryable":true,
-            "jobId":String::from_utf8_lossy(&id),"nextAction":"inspect_original_job"}),
-                4,
+                json!({"command":command,"status":if stale {"review"} else {"pending"},
+            "code":if stale {"JOB_NEEDS_RECONCILE"} else {"EARLIER_EVIDENCE_UNRESOLVED"},
+            "stage":"reconcile","retryable":!stale,"jobId":String::from_utf8_lossy(&id),
+            "nextAction":if stale {"review"} else {"inspect_original_job"}}),
+                if stale { 3 } else { 4 },
             );
         }
         StateError::Busy => ("JOB_BUSY", "wait", 4),

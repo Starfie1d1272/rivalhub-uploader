@@ -34,6 +34,7 @@ pub enum StateError {
     NoReceipt,
     Interrupted,
     EarlierEvidence([u8; 64]),
+    StaleEvidence([u8; 64]),
 }
 impl From<JobError> for StateError {
     fn from(e: JobError) -> Self {
@@ -378,12 +379,14 @@ impl JobState {
             },
             _ => false,
         };
-        // A legacy uncertain job without a recorded start or a backward
-        // clock jump cannot establish that the recovery window is still open.
-        unresolved
-            && self.unresolved_since_unix.is_none_or(|since| {
-                since == 0 || at < since || at - since >= UNRESOLVED_REVIEW_SECONDS
-            })
+        unresolved && self.review_window_elapsed_at(at)
+    }
+
+    fn review_window_elapsed_at(&self, at: u64) -> bool {
+        // A legacy job without a recorded start or a backward clock jump
+        // cannot establish that the recovery window is still open.
+        self.unresolved_since_unix
+            .is_none_or(|since| since == 0 || at < since || at - since >= UNRESOLVED_REVIEW_SECONDS)
     }
 
     pub fn execution_exit(&self) -> u8 {
@@ -718,6 +721,11 @@ impl JobStore {
         let stale = locked.state.needs_reconcile();
         if stale && action == Action::Submit {
             // A source-driven batch row is not approval to recover an old job.
+            // A prior interruption is historical, not this command's exit.
+            if locked.state.interrupted {
+                locked.state.interrupted = false;
+                locked.save()?;
+            }
             return Ok(());
         }
         match (&locked.state.evidence, action) {
@@ -796,8 +804,7 @@ impl JobStore {
             locked.save()?;
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
-        let stale = locked.state.needs_reconcile();
-        if stopped() || (stale && action == Action::Submit) {
+        if stopped() || (locked.state.needs_reconcile() && action == Action::Submit) {
             return Ok(());
         }
         if !matches!(
@@ -964,6 +971,12 @@ impl JobStore {
         let Observation::Current(map) = observed else {
             unreachable!()
         };
+        // The send gate uses age, not the previous status: a fresh response
+        // may have restored an exact import previously marked Changed.
+        let stale = locked.state.review_window_elapsed_at(now());
+        if stale && action == Action::Submit {
+            return Ok(());
+        }
         let action = match (archive_only, action) {
             (true, Action::Submit) => Action::ArchiveRetry,
             _ => action,
@@ -990,8 +1003,7 @@ impl JobStore {
             }
             _ => return Ok(()),
         };
-        // An old upload is never re-sent based on absent/unknown status
-        // fields, nor does website presence stand in for its exact receipt.
+        // Website presence or an unknown field cannot recover an exact receipt.
         if (archive_only || stale) && map.has_archive != Some(false) {
             if attempts != 0 {
                 // Presence alone cannot recover an ACK for these exact bytes.

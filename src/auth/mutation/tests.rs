@@ -584,6 +584,13 @@ fn cancelled_mutations_reopen_receipts_and_reconcile_before_exact_archive_retry(
         map["hasArchive"] = json!(archive);
         value
     }
+    fn changed(r: Request) -> Value {
+        let mut value = directory(r, true, false);
+        let row = value.pointer_mut(ROW).unwrap();
+        row["evidenceRevision"] = json!("f".repeat(64));
+        row["target"]["evidenceRevision"] = json!("f".repeat(64));
+        value
+    }
     fn archive(r: &Request) -> (&str, u64) {
         assert_eq!(
             r.line,
@@ -618,7 +625,21 @@ fn cancelled_mutations_reopen_receipts_and_reconcile_before_exact_archive_retry(
             // The server consumed the bytes, but the client has no valid ACK.
             (503, "", json!({}))
         },
+        |_, r| (200, "", changed(r)),
         |_, r| (200, "", directory(r, true, true)),
+        |_, r| (200, "", directory(r, true, false)),
+        |_, r| (200, "", changed(r)),
+        |_, r| {
+            let mut value = directory(r, true, false);
+            value
+                .pointer_mut(ROW)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("hasArchive");
+            (200, "", value)
+        },
+        |_, r| (200, "", directory(r, true, false)),
         |_, r| {
             let (hash, bytes) = archive(&r);
             (
@@ -698,7 +719,48 @@ fn cancelled_mutations_reopen_receipts_and_reconcile_before_exact_archive_retry(
     assert_eq!(store.status(&id).unwrap().1, put);
     STOP.store(false, Ordering::Relaxed);
 
-    let reconciled = run(Action::Resume);
+    use crate::job::state::{CurrentEvidence, FailureCode};
+
+    expire_job(root.path(), &id);
+    let changed_state = run(Action::Resume);
+    assert!(matches!(
+        changed_state.evidence,
+        EvidenceProgress::Received {
+            current: CurrentEvidence::Changed,
+            ..
+        }
+    ));
+    let present = run(Action::Resume);
+    assert!(present.needs_reconcile());
+    assert!(matches!(present.archive, ArchiveProgress::AwaitingReceipt {
+        attempts: 1, last_failure: Some(ref failure),
+    } if failure.code == FailureCode::ArchiveReceiptUnknown));
+    // A subsequent absence cannot undo the fact that the old receipt is unknown.
+    assert_eq!(run(Action::Resume), present);
+
+    // Independently exercise the received-but-not-yet-archived persisted state.
+    let mut unsent = post;
+    unsent.unresolved_since_unix = Some(1);
+    std::fs::write(
+        root.path().join(&id).join("state.json"),
+        serde_json::to_vec(&unsent).unwrap(),
+    )
+    .unwrap();
+    let changed_state = run(Action::Resume);
+    assert!(matches!(
+        changed_state.evidence,
+        EvidenceProgress::Received {
+            current: CurrentEvidence::Changed,
+            ..
+        }
+    ));
+    let unknown = run(Action::ArchiveRetry);
+    assert!(unknown.needs_reconcile());
+    assert!(matches!(unknown.archive, ArchiveProgress::Blocked {
+        attempts: 0, ref failure,
+    } if failure.code == FailureCode::ArchiveStatusUnknown));
+
+    let reconciled = run(Action::ArchiveRetry);
     assert!(!reconciled.interrupted);
     assert!(matches!(
         reconciled.archive,
@@ -808,6 +870,8 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
         |_, r| (200, "", pending(r, false)),
         |_, r| (200, "", current(r, true)),
         |_, r| (200, "", pending(r, true)),
+        |_, r| (200, "", pending(r, false)),
+        |_, r| (200, "", pending(r, false)),
         |_, r| (200, "", pending(r, false)),
         |_, r| {
             assert_original(&r);
@@ -958,17 +1022,38 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "claim"))
         .unwrap();
-    std::fs::remove_file(&claim).unwrap();
-    CLAIM_PATH.set(claim).unwrap();
     assert_eq!(reopened.status(original.id()).unwrap().1, pending_state);
     expire_job(root.path(), original.id());
-    let stale = reopened.status(original.id()).unwrap().1;
+    let mut stale = reopened.status(original.id()).unwrap().1;
     assert!(stale.needs_reconcile());
     assert_eq!(stale.next_action(), "review");
-    assert_eq!(
-        run(&reopened, original.id(), Action::Submit).unwrap().1,
-        stale
-    );
+    stale.interrupted = true;
+    std::fs::write(
+        root.path().join(original.id()).join("state.json"),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+
+    // A stale source-driven row directs the exact source back to the
+    // frozen job, but does not mislabel the different archive's attempt.
+    assert!(matches!(
+        reopened.prepare_authorized(&actual, None, &client, selection(), &signal),
+        Err(StateError::StaleEvidence(owner)) if owner.as_slice() == original.id().as_bytes()
+    ));
+    assert!(blocked(
+        reopened
+            .prepare_authorized(&repacked, None, &client, selection(), &signal)
+            .err()
+            .unwrap()
+    ));
+    assert_eq!(std::fs::read(&claim).unwrap(), original.id().as_bytes());
+    stale.interrupted = false;
+    let current = run(&reopened, original.id(), Action::Submit).unwrap().1;
+    assert_eq!(current, stale);
+    assert_eq!(current.execution_exit(), 3);
+    std::fs::remove_file(&claim).unwrap();
+    CLAIM_PATH.set(claim).unwrap();
+
     let reconciled = run(&reopened, original.id(), Action::Resume).unwrap().1;
     assert!(matches!(
         reconciled.evidence,
