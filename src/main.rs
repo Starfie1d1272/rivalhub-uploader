@@ -472,7 +472,7 @@ fn main() -> ExitCode {
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
                 "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes(),
-                    "dem": {"maxBytes": exporter::MAX_DEM_BYTES, "exporterVersion": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA} },
+                    "dem": {"maxBytes": exporter::MAX_DEM_BYTES, "exporterVersion": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA, "archiveMode": "research", "compressionLevel": 3} },
                 "exitCodes": { "0": "complete", "2": "bad_arguments_or_input",
                     "3": "review_or_requested_full_but_partial", "4": "retryable_failure", "5": "integrity_rejection", "6": "internal_or_output_error" },
             }),

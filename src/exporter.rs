@@ -157,7 +157,7 @@ fn export_into(
         .arg(&demo)
         .arg("-o")
         .arg(&zip)
-        .args(["--compress-level", "3", "--quiet"])
+        .args(["--research", "--compress-level", "3", "--quiet"])
         .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

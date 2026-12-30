@@ -21,7 +21,7 @@ rivalhub-uploader exporter /path/to/cs2df --json
 rivalhub-uploader analyze "第一张 古堡.dem" --exporter /path/to/cs2df --json
 ```
 
-Windows 使用官方 `cs2df.exe`，macOS arm64 与 Linux x64 使用官方 `cs2df`。候选按已核官方发布包内二进制 SHA-256 验证；工具不自动下载。导出进程无窗口、无凭据及原始日志输出，超时上限 600 秒。所生成的 3.2 ZIP 仍走同一 reader 并核原 DEM 摘要。本地 ZIP 大小上限由官方 reader 提供，通过 `schema` 查看；它不等于网站归档限制。
+Windows 使用官方 `cs2df.exe`，macOS arm64 与 Linux x64 使用官方 `cs2df`。候选按已核官方发布包内二进制 SHA-256 验证；工具不自动下载。导出进程无窗口、无凭据及原始日志输出，超时上限 600 秒。原始 DEM 默认生成包含 `duels.json` 的 research 3.2 ZIP（压缩等级 3），保留旧上传器的完整研究归档；DAK 分析仍只读取 11 条事实流，并核原 DEM 摘要。已有 ZIP 保留原字节。性能测量见 [单图候选基准](docs/native-single-map-benchmark.md)。本地 ZIP 大小上限由官方 reader 提供，通过 `schema` 查看；它不等于网站归档限制。
 
 `inspect` 返回清单和流状态；`analyze` 请求单图事实，默认 `full`，也支持 `combat`。JSON 输出为一个 `rivalhub-uploader-result/1` 对象，DAK 报告保留自己的 `resultSchema`。退出码：0 完成请求，2 参数或输入错误，3 请求全量但只能得到局部事实，4 原始 DEM 导出超时，6 内部或输出错误。显式 `--help` 输出普通文本。以上命令无需配对或网络。
 

@@ -86,3 +86,4 @@ jobs:
           binary="$check_dir/cs2df$ext"
           "./target/debug/rivalhub-uploader$ext" exporter "$binary" --json
           test "$("$binary" --version | tr -d '\r')" = 'cs2df 6.2.0'
+          "$binary" export --help | grep -F -- '--research'
