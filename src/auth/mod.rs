@@ -11,6 +11,7 @@ mod wire;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use vault::{Item, NativeVault, Vault, fingerprint, mutation_lock};
 pub use wire::Site;
 use wire::Wire;
@@ -25,6 +26,7 @@ pub enum AuthError {
     CredentialUnsupported,
     CredentialBusy,
     NoPairingIntent,
+    PairingCancelled,
     NoCredential,
     NoPairingIdentity,
     MutationRequiresLoopback,
@@ -45,6 +47,7 @@ impl AuthError {
             Self::CredentialUnsupported => "CREDENTIAL_STORE_UNSUPPORTED",
             Self::CredentialBusy => "PAIRING_BUSY",
             Self::NoPairingIntent => "PAIRING_NOT_STARTED",
+            Self::PairingCancelled => "PAIRING_CANCELLED",
             Self::NoCredential => "PAIRING_REQUIRED",
             Self::NoPairingIdentity => "ACTIVE_PAIRING_ID_UNAVAILABLE",
             Self::MutationRequiresLoopback => "MUTATION_REQUIRES_ISOLATED_SITE",
@@ -94,6 +97,12 @@ pub struct StartedPairing {
 }
 
 impl StartedPairing {
+    pub fn pairing_id(&self) -> &str {
+        &self.pairing_id
+    }
+    pub fn expires_at(&self) -> &str {
+        &self.expires_at
+    }
     pub fn authorize_url(&self) -> &str {
         &self.authorize_url
     }
@@ -158,6 +167,78 @@ pub fn poll(site: Site) -> Result<PairingState, AuthError> {
     let store = NativeVault::available()?;
     let _guard = mutation_lock()?;
     poll_with(&Wire::new(site), &store)
+}
+
+/// A process-local authorization fence for one desktop pairing intent.
+/// Cancellation is linearized with native credential persistence, not with
+/// HTTP completion. Never expose or serialize this guard into the renderer.
+#[derive(Clone)]
+pub struct PairingPermit(Arc<Mutex<bool>>);
+
+impl Default for PairingPermit {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(true)))
+    }
+}
+
+impl PairingPermit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(mut active) = self.0.lock() {
+            *active = false;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.0.lock().is_ok_and(|active| *active)
+    }
+}
+
+/// Poll only the selected pending intent, and persist only while its permit
+/// is still active. The mutation lock also protects against another process
+/// starting, consuming, or replacing this intent during the network request.
+pub fn poll_for(
+    site: Site,
+    expected_pairing_id: &str,
+    permit: &PairingPermit,
+) -> Result<PairingState, AuthError> {
+    if !permit.is_active() {
+        return Err(AuthError::PairingCancelled);
+    }
+    let store = NativeVault::available()?;
+    let _guard = mutation_lock()?;
+    poll_for_with(
+        &Wire::new(site),
+        &store,
+        Some((expected_pairing_id, permit)),
+    )
+}
+
+/// Forget only the specified pending intent. No network call or change to
+/// an earlier active credential; absent/replaced intents are harmless no-ops.
+pub fn cancel_pending(site: &Site, expected_pairing_id: &str) -> Result<(), AuthError> {
+    let store = NativeVault::available()?;
+    let _guard = mutation_lock()?;
+    cancel_pending_with(site, &store, expected_pairing_id)
+}
+
+fn cancel_pending_with(
+    site: &Site,
+    store: &impl Vault,
+    expected_pairing_id: &str,
+) -> Result<(), AuthError> {
+    let Some(secret) = store.read(site, Item::Pending)? else {
+        return Ok(());
+    };
+    let intent: Intent =
+        serde_json::from_str(&secret).map_err(|_| AuthError::CredentialUnavailable)?;
+    if intent.pairing_id == expected_pairing_id {
+        store.remove(site, Item::Pending)?;
+    }
+    Ok(())
 }
 
 /// Clear only this origin's local items. This does not revoke anything on
@@ -281,6 +362,17 @@ fn start_with(wire: &Wire, store: &impl Vault) -> Result<StartedPairing, AuthErr
 }
 
 fn poll_with(wire: &Wire, store: &impl Vault) -> Result<PairingState, AuthError> {
+    poll_for_with(wire, store, None)
+}
+
+fn poll_for_with(
+    wire: &Wire,
+    store: &impl Vault,
+    owner: Option<(&str, &PairingPermit)>,
+) -> Result<PairingState, AuthError> {
+    if owner.is_some_and(|(_, permit)| !permit.is_active()) {
+        return Err(AuthError::PairingCancelled);
+    }
     let secret = store
         .read(wire.site(), Item::Pending)?
         .ok_or(AuthError::NoPairingIntent)?;
@@ -289,7 +381,27 @@ fn poll_with(wire: &Wire, store: &impl Vault) -> Result<PairingState, AuthError>
     if !crate::evidence::valid_guid(&intent.pairing_id) || !valid_token(&intent.poll_token) {
         return Err(AuthError::CredentialUnavailable);
     }
-    match wire.poll::<PollWire>(&intent)? {
+    if owner.is_some_and(|(expected, _)| intent.pairing_id != expected) {
+        return Err(AuthError::NoPairingIntent);
+    }
+    if owner.is_some_and(|(_, permit)| !permit.is_active()) {
+        return Err(AuthError::PairingCancelled);
+    }
+    // A canceled in-flight response can never reach a write or consume the
+    // intent. Holding the permit guard through all mutations makes cancel()
+    // and persistence mutually exclusive, even when a response races cancel.
+    let response = wire.poll::<PollWire>(&intent);
+    let _permit_guard = match owner {
+        Some((_, permit)) => {
+            let active = permit.0.lock().map_err(|_| AuthError::PairingCancelled)?;
+            if !*active {
+                return Err(AuthError::PairingCancelled);
+            }
+            Some(active)
+        }
+        None => None,
+    };
+    match response? {
         PollWire::Pending { expires_at } if valid_timestamp(&expires_at) => {
             Ok(PairingState::Pending { expires_at })
         }

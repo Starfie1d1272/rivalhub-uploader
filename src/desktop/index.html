@@ -83,11 +83,10 @@ SOFTWARE.
         <label for="address">RivalHub 网站地址 · 隔离候选</label>
         <div class="input-row">
           <input id="address" type="url" readonly placeholder="https://你的赛事网站">
-          <button class="primary" data-action="pair_start" id="start"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-link-horizontal lucide-link-2" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"></path><path d="M15 7h2a5 5 0 1 1 0 10h-2"></path><line x1="8" x2="16" y1="12" y2="12"></line></svg> <span>连接 RivalHub</span></button>
+          <button class="primary" data-action="pair_start" id="start"><svg id="pair-link-icon" xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-link-horizontal lucide-link-2" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2"></path><path d="M15 7h2a5 5 0 1 1 0 10h-2"></path><line x1="8" x2="16" y1="12" y2="12"></line></svg> <svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-loader-circle lucide-loader-2 spin" aria-hidden="true" id="pair-spinner" hidden=""><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg><span id="pair-label">连接 RivalHub</span></button>
         </div>
         <p role="status" class="notice" id="pair" hidden></p>
-        <button class="text-button" data-action="pair_open" id="open" hidden>打开授权页面 <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-external-link" aria-hidden="true"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></svg></button>
-        <button class="text-button" data-action="pair_poll" id="poll" hidden>检查授权</button>
+        <div id="pair-actions"></div>
       </div>
     </section>
     <section class="upload-panel">
@@ -111,7 +110,7 @@ SOFTWARE.
     </section>
     <footer>
       <p>遇到问题时，按错误提示检查比赛或连接。<br><span>Demo 只在本机解析；本地任务可继续核对回执和补传数据包。</span></p>
-      <button class="secondary" data-action="jobs" id="jobs"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-download" aria-hidden="true"><path d="M12 15V3"></path><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path></svg> <span>查看本地任务</span></button>
+      <button class="secondary" data-action="jobs" id="jobs"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-download" aria-hidden="true"><path d="M12 15V3"></path><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path></svg> <span id="jobs-label">查看本地任务</span></button>
     </footer>
   </main>
   <div class="overlay" id="selection" hidden>

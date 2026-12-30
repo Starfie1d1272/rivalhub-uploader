@@ -1,5 +1,5 @@
 use rivalhub_uploader::{
-    auth::{self, AuthError, PairingState, Site},
+    auth::{self, AuthError, PairingPermit, PairingState, Site, StartedPairing},
     job::{
         JobError, JobStore, LivePreparation, PreparationReview,
         preview::{Preview, PreviewError},
@@ -17,13 +17,18 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) enum Request {
     PairStatus,
-    PairStart,
-    PairPoll,
+    PairStart {
+        generation: u64,
+        permit: PairingPermit,
+    },
+    PairCancel {
+        generation: u64,
+    },
     Pick(Vec<PathBuf>),
     Submit {
         index: usize,
@@ -58,6 +63,10 @@ pub(crate) enum View {
         status: &'static str,
         can_open: bool,
         connected: bool,
+        generation: u64,
+        waiting: bool,
+        cancelled: bool,
+        open_once: bool,
     },
     Batch {
         generation: u64,
@@ -77,6 +86,7 @@ pub(crate) enum View {
         conflicting_imports: bool,
     },
     Jobs {
+        generation: u64,
         rows: Vec<(String, String)>,
     },
     Job {
@@ -101,6 +111,7 @@ pub(crate) struct Row {
     teams: String,
     detail: String,
     date: String,
+    map_id: String,
     pub(crate) enabled: bool,
 }
 
@@ -124,17 +135,48 @@ impl Reply {
 }
 
 impl Reply {
-    fn authorization(status: &'static str, url: Option<String>, connected: bool) -> Self {
+    fn authorization(
+        status: &'static str,
+        connected: bool,
+        generation: u64,
+        flight: Option<&PairFlight>,
+        cancelled: bool,
+        open_once: bool,
+    ) -> Self {
         Self {
             view: View::Pair {
                 status,
-                can_open: url.is_some(),
                 connected,
+                generation,
+                waiting: flight.is_some(),
+                can_open: flight.is_some(),
+                cancelled,
+                open_once,
             },
-            authorize_url: url,
+            authorize_url: flight.map(|flight| flight.started.authorize_url().to_owned()),
             done: true,
         }
     }
+}
+
+struct PairFlight {
+    generation: u64,
+    started: StartedPairing,
+    permit: PairingPermit,
+    deadline: Instant,
+    next: Instant,
+}
+
+fn pairing_deadline(expires_at: &str) -> Instant {
+    let unix =
+        time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+            .map(|expires| expires.unix_timestamp())
+            .unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    Instant::now() + Duration::from_secs(unix.saturating_sub(now).clamp(0, 600) as u64)
 }
 
 #[derive(Clone, Serialize)]
@@ -322,7 +364,7 @@ impl Service {
         mut publish: impl FnMut(Reply),
     ) {
         let mut batch = Batch::<Preview>::default();
-        let mut approval: Option<String> = None;
+        let mut pairing: Option<PairFlight> = None;
         loop {
             if cancel.load(Ordering::Relaxed)
                 && (batch.active.is_some()
@@ -346,8 +388,17 @@ impl Service {
             }
             let req = match queue.recv_timeout(Duration::from_secs(1)) {
                 Ok(req) => req,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.poll_pairing(&mut pairing, &mut publish);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(flight) = pairing.take() {
+                        flight.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    }
+                    break;
+                }
             };
             match req {
                 Request::Pick(paths) => {
@@ -451,47 +502,167 @@ impl Service {
                             .map_err(StateError::Job)
                             .map_err(Into::into)
                     }) {
-                        Ok(rows) => Reply::done(View::Jobs { rows }),
+                        Ok(rows) => Reply::done(View::Jobs {
+                            generation: 0,
+                            rows,
+                        }),
                         Err(error) => error.reply(),
                     },
                 ),
                 Request::PairStatus => publish(match auth::binding(&self.site) {
-                    Ok(_) => Reply::authorization("设备已配对", None, true),
+                    Ok(_) => Reply::authorization("设备已配对", true, 0, None, false, false),
                     Err(AuthError::NoCredential | AuthError::NoPairingIdentity) => {
-                        Reply::authorization("请先配对设备", approval.clone(), false)
+                        Reply::authorization("请先配对设备", false, 0, None, false, false)
                     }
                     Err(error) => auth_error(error),
                 }),
-                Request::PairStart => {
-                    // A pairing change invalidates all current preview bindings.
+                Request::PairStart { generation, permit } => {
                     batch.cancel();
                     publish(batch.snapshot(true));
-                    publish(match auth::start(self.site.clone()) {
-                        Ok(start) => {
-                            approval = Some(start.authorize_url().to_owned());
-                            Reply::authorization("在网页确认设备授权", approval.clone(), false)
+                    if let Some(old) = pairing.take() {
+                        old.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, old.started.pairing_id());
+                    }
+                    match auth::start(self.site.clone()) {
+                        Ok(started) => {
+                            let deadline = pairing_deadline(started.expires_at());
+                            pairing = Some(PairFlight {
+                                generation,
+                                started,
+                                permit,
+                                deadline,
+                                next: Instant::now(),
+                            });
+                            if pairing.as_ref().is_some_and(|flight| {
+                                flight.permit.is_active() && flight.deadline > Instant::now()
+                            }) {
+                                publish(Reply::authorization(
+                                    "请在浏览器登录 RivalHub 并确认授权，此窗口会自动继续。",
+                                    false,
+                                    generation,
+                                    pairing.as_ref(),
+                                    false,
+                                    true,
+                                ));
+                            } else {
+                                self.poll_pairing(&mut pairing, &mut publish);
+                            }
                         }
-                        Err(error) => auth_error(error),
-                    });
+                        Err(error) => publish(Reply::authorization(
+                            auth_message(error),
+                            auth::binding(&self.site).is_ok(),
+                            generation,
+                            None,
+                            !permit.is_active(),
+                            false,
+                        )),
+                    }
                 }
-                Request::PairPoll => {
-                    batch.cancel();
-                    publish(batch.snapshot(true));
-                    publish(match auth::poll(self.site.clone()) {
+                Request::PairCancel { generation } => {
+                    if pairing
+                        .as_ref()
+                        .is_some_and(|flight| flight.generation == generation)
+                    {
+                        let flight = pairing.take().expect("matching active pairing");
+                        flight.permit.cancel();
+                        let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    }
+                    // Even if polling completed just before this command, report the
+                    // actual credential state rather than claiming it was undone.
+                    publish(Reply::authorization(
+                        "已取消等待。",
+                        auth::binding(&self.site).is_ok(),
+                        generation,
+                        None,
+                        true,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn poll_pairing(&self, pairing: &mut Option<PairFlight>, publish: &mut impl FnMut(Reply)) {
+        let Some(flight) = pairing.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let cancelled = !flight.permit.is_active();
+        if cancelled || now >= flight.deadline {
+            let Some(flight) = pairing.take() else { return };
+            let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+            publish(Reply::authorization(
+                if cancelled {
+                    "已取消等待。"
+                } else {
+                    "授权已过期，请重新配对。"
+                },
+                auth::binding(&self.site).is_ok(),
+                flight.generation,
+                None,
+                cancelled,
+                false,
+            ));
+            return;
+        }
+        if now < flight.next {
+            return;
+        }
+        match auth::poll_for(
+            self.site.clone(),
+            flight.started.pairing_id(),
+            &flight.permit,
+        ) {
+            Ok(PairingState::Pending { expires_at }) => {
+                flight.deadline = flight.deadline.min(pairing_deadline(&expires_at));
+                flight.next = Instant::now() + Duration::from_secs(1);
+            }
+            Err(error) if error.retryable() && flight.permit.is_active() => {
+                let delay = error.retry_after().unwrap_or(1).clamp(1, 600);
+                flight.next = Instant::now() + Duration::from_secs(delay.into());
+                publish(Reply::authorization(
+                    "正在重试授权连接，请在浏览器确认。",
+                    false,
+                    flight.generation,
+                    Some(flight),
+                    false,
+                    false,
+                ));
+            }
+            result => {
+                let flight = pairing.take().expect("active pairing");
+                let cancelled = !flight.permit.is_active()
+                    || matches!(result, Err(AuthError::PairingCancelled));
+                let (status, connected) = if cancelled {
+                    let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                    ("已取消等待。", auth::binding(&self.site).is_ok())
+                } else {
+                    match result {
+                        Ok(PairingState::Authorized {
+                            active_pairing_id: Some(_),
+                        }) => ("设备已配对", true),
                         Ok(PairingState::Authorized { .. }) => {
-                            approval = None;
-                            Reply::authorization("设备已配对", None, true)
+                            ("站点未提供配对身份，请重新配对。", false)
                         }
-                        Ok(PairingState::Pending { .. }) => {
-                            Reply::authorization("等待网页授权", approval.clone(), false)
+                        Ok(PairingState::Expired) => (
+                            "授权已过期，请重新配对。",
+                            auth::binding(&self.site).is_ok(),
+                        ),
+                        Err(error) => {
+                            let _ = auth::cancel_pending(&self.site, flight.started.pairing_id());
+                            (auth_message(error), auth::binding(&self.site).is_ok())
                         }
-                        Ok(PairingState::Expired) => {
-                            approval = None;
-                            Reply::authorization("授权已过期，请重新配对", None, false)
-                        }
-                        Err(error) => auth_error(error),
-                    });
-                }
+                        Ok(PairingState::Pending { .. }) => unreachable!("pending handled above"),
+                    }
+                };
+                publish(Reply::authorization(
+                    status,
+                    connected,
+                    flight.generation,
+                    None,
+                    cancelled,
+                    false,
+                ));
             }
         }
     }
@@ -695,6 +866,7 @@ fn preview_view(result: &Preview, generation: u64, row_id: String, file: String)
                     teams,
                     detail,
                     date,
+                    map_id: safe_text(&row.map_id),
                     enabled: row.available,
                 }
             })

@@ -39,7 +39,8 @@ For isolated native packaging and legacy acceptance, see the
    build output. Check that it opens offline without spawning a console or
    server (use a release build for the Windows console check), and that the
    picker handles filenames with spaces and Chinese characters.
-2. Pair against a disposable site, approve in the browser and check status.
+2. Pair against a disposable site with one click, approve in the native-opened
+   browser and wait for automatic bounded polling. Check reopen/cancel waiting.
    Select a new DEM; verify the title and score match the website. With two
    eligible maps, verify no candidate is chosen until the operator selects
    one. Confirm, and compare the frozen job and receipt with the CLI for the
@@ -58,9 +59,11 @@ bytes and a read-only loopback catalog. Neither replaces graphical acceptance
 or proves upgrade, signing, distribution, or production behavior.
 
 Normal preview expiry drops its in-memory analysis and owned temporary archive.
-An abrupt process or power failure can still leave an uncommitted staging
-directory, as with the CLI. It is not eligible for recovery or automatic cleanup;
-proper cross-process orphan cleanup remains a separate G acceptance item.
+An abrupt process or power failure can leave staging. The bounded preview
+cleanup introduced in #22 reclaims only eligible expired owned previews after
+checking their cross-process lease and integrity; active, unknown or otherwise
+ineligible directories are retained. A staged preview is never an uploaded
+receipt or a resumable frozen submission.
 
 ## Native Windows rendering regression
 
@@ -108,6 +111,11 @@ is read-only. Production site switching, log-export and automatic-update
 controls are not rendered as nonfunctional buttons. Pairing, file selection,
 native serial processing, per-row retries, and durable recovery communicate
 through the typed IPC; displayed data does not include source paths or tokens.
+The Rust-owned pairing session opens the validated browser link once, polls
+within the returned expiry and a bounded local timeout, and supports cancel
+and reopen without exposing credentials. The current batch remains available
+when exiting local history; history actions are tied to the displayed opaque
+job ID and generation. Ambiguous candidate cards show the actual map ID.
 
 Visual acceptance compared the actual legacy JSX rendered with React 19.3.1
 and Lucide 1.96.0 against the restored page at 1080x800 using identical

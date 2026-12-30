@@ -36,10 +36,23 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
   vm.runInNewContext(source, {window, document: {
     getElementById: el,
     createElement: tag => new Control(tag),
-    querySelectorAll: () => { el("site-open").dataset.action = "open_site"; return [el("site-open")]; },
+    querySelectorAll: () => { el("site-open").dataset.action = "open_site"; el("jobs").dataset.action = "jobs"; return [el("site-open"), el("jobs")]; },
   }});
   window.ui.render({kind:"pair", connected:false, status:"请先配对设备", can_open:false});
   assert.equal(el("pair").hidden,true);
+  const waiting = generation => ({kind:"pair",connected:false,status:"请确认授权",can_open:true,waiting:true,generation});
+  window.ui.render(waiting(1));
+  assert.equal(el("pair-label").textContent,"等待浏览器授权");
+  const staleOpen = el("pair-actions").children[0];
+  const staleCancel = el("pair-actions").children[1];
+  window.ui.render(waiting(2));
+  const beforePair = messages.length;
+  staleOpen.events.click(); staleCancel.events.click();
+  assert.equal(messages.length,beforePair);
+  el("pair-actions").children[0].events.click();
+  assert.deepEqual(messages.at(-1),{action:"pair_open",generation:2});
+  el("pair-actions").children[1].events.click();
+  assert.deepEqual(messages.at(-1),{action:"pair_cancel",generation:2});
   window.ui.render({kind:"pair", connected:true, status:"设备已配对", can_open:false});
   assert.equal(el("connection-status").textContent, "已连接 RivalHub");
   el("site-open").events.click();
@@ -57,12 +70,13 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
 
   const preview = (map, generation) => ({
     kind:"preview", file:one.name, map, generation, score:[13,10], selected:null,
-    rows:[{label:map, enabled:true}], truncated:false, conflicting_imports:false,
+    rows:[{label:map, map_id:"map-"+generation, enabled:true}], truncated:false, conflicting_imports:false,
   });
   window.ui.render(preview("Ancient", 4));
   const stale = el("candidates").children[0];
   const staleSkip = el("skip-action").children[0];
   window.ui.render(preview("Nuke", 5));
+  assert.equal(el("candidates").children[0].children.at(-1).textContent,"地图编号 map-5");
   const seen = messages.length;
   stale.events.click();
   staleSkip.events.click();
@@ -78,7 +92,9 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
     {...one, phase:"done",job_id:a},
     {...two, phase:"failed",retryable:true},
   ]};
+  window.ui.progress({message:"正在上传",cancellable:true});
   window.ui.render(finished);
+  assert.equal(el("status").hidden,true);
   assert.equal(el("pick").disabled, false);
   const [inspect,retry] = el("task-rows").querySelectorAll("button");
   inspect.events.click();
@@ -86,8 +102,21 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
   retry.events.click();
   assert.deepEqual(messages.at(-1), {action:"retry_batch",id:two.id,generation:2});
   window.ui.render({...finished,generation:3});
-  const replaced = messages.length;
+  let replaced = messages.length;
   retry.events.click();
+  assert.equal(messages.length,replaced);
+
+  window.ui.render({kind:"jobs",generation:20,rows:[[a,"历史任务"]]});
+  const oldInspect=el("task-rows").querySelectorAll("button")[0];
+  oldInspect.events.click();
+  assert.deepEqual(messages.at(-1),{action:"inspect",id:a,generation:20});
+  assert.equal(el("jobs-label").textContent,"返回本次任务");
+  el("jobs").events.click();
+  assert.deepEqual(messages.at(-1),{action:"return_batch"});
+  assert.equal(el("queue-label").textContent,"本次任务");
+  assert.equal(el("task-rows").children.length,2);
+  replaced=messages.length;
+  oldInspect.events.click();
   assert.equal(messages.length,replaced);
 
   const job = (id,generation) => ({kind:"job",id,generation,next:"archive_retry",evidence:"已同步",archive:"待归档"});

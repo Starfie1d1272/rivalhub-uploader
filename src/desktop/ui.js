@@ -9,7 +9,7 @@ window.addEventListener("DOMContentLoaded", () => {
     unconfirmed: "待确认", failed: "失败", cancelled: "已取消", skipped: "已跳过",
   };
   let connected = false, busy = false, cancellable = false;
-  let preview = null, job = null, batch = null, history = null;
+  let preview = null, job = null, batch = null, history = null, pairing = null;
 
   function status(message) {
     text("status", message || "");
@@ -31,10 +31,10 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   function lock() {
     const batchActive = activeBatch();
-    el("pick").disabled = busy || batchActive || !connected;
-    el("start").disabled = el("repair").disabled = el("site-open").disabled = busy || batchActive;
-    el("open").disabled = el("poll").disabled = busy;
-    el("jobs").disabled = busy || batchActive;
+    el("pick").disabled = busy || batchActive || !!pairing || !connected;
+    el("start").disabled = el("repair").disabled = el("site-open").disabled = busy || batchActive || !!pairing;
+    for (const button of el("pair-actions").querySelectorAll("button")) button.disabled = busy;
+    el("jobs").disabled = busy || batchActive || !!pairing;
     for (const button of el("recover-action").querySelectorAll("button")) button.disabled = busy || batchActive;
     for (const button of el("skip-action").querySelectorAll("button")) button.disabled = busy;
     el("cancel").hidden = !cancellable && !batchActive;
@@ -63,9 +63,10 @@ window.addEventListener("DOMContentLoaded", () => {
     return button;
   }
   function renderTable() {
-    const rows = history ?? batch?.rows ?? [];
+    const rows = history?.rows ?? batch?.rows ?? [];
     const isHistory = history !== null;
     text("queue-label", isHistory ? "本地任务" : "本次任务");
+    text("jobs-label", isHistory ? "返回本次任务" : "查看本地任务");
     text("queue-count", String(rows.length));
     text("queue-summary", rows.length
       ? isHistory ? rows.length + " 项任务" : rows.filter(row => row.phase === "done").length + " 场已完成"
@@ -73,17 +74,18 @@ window.addEventListener("DOMContentLoaded", () => {
     text("empty-title", isHistory ? "暂无本地任务" : connected ? "暂无上传任务" : "请先连接 RivalHub");
     el("empty").hidden = rows.length > 0;
     el("task-table").hidden = !rows.length;
-    const items = rows.map((row, index) => {
+    const items = rows.map(row => {
       const tr = node("tr");
       const name = node("td"), phase = node("td"), result = node("td");
       name.append(node("strong", isHistory ? row[1] : row.name, "filename"));
       if (isHistory) {
         name.append(node("small", row[0], "diagnostic"));
         phase.append(node("span", "已保存", "badge"));
+        const generation = history.generation;
         result.append(actionButton("查看回执", () => {
-          if (history !== rows || busy || activeBatch()) return;
+          if (history?.generation !== generation || busy || activeBatch() || pairing) return;
           jobClosed();
-          send("inspect", {index});
+          send("inspect", {id:row[0], generation});
         }));
       } else {
         name.append(node("p", row.match || "等待识别队伍和地图"));
@@ -116,7 +118,8 @@ window.addEventListener("DOMContentLoaded", () => {
   function render(data) {
     if (data.kind === "batch") {
       batch = data;
-      history = null;
+      status("");
+      if (data.active != null) history = null;
       if (typeof data.busy === "boolean") {
         busy = data.busy;
         cancellable = busy && activeBatch();
@@ -139,9 +142,25 @@ window.addEventListener("DOMContentLoaded", () => {
       el("connect-form").hidden = connected;
       text("pair", data.status);
       el("pair").hidden = connected || (!data.can_open && ["请配对设备","请先配对设备"].includes(data.status));
-      el("start").hidden = data.can_open;
-      el("open").hidden = !data.can_open;
-      el("poll").hidden = !data.can_open;
+      pairing = data.waiting ? {generation:data.generation} : null;
+      text("pair-label", pairing ? "等待浏览器授权" : "连接 RivalHub");
+      el("pair-link-icon").hidden = !!pairing;
+      el("pair-spinner").hidden = !pairing;
+      el("pair-actions").replaceChildren();
+      if (pairing) {
+        const generation = pairing.generation;
+        el("pair-actions").append(
+          actionButton("重新打开授权页面", () => {
+            if (pairing?.generation === generation && !busy) send("pair_open", {generation});
+          }),
+          actionButton("取消等待", () => {
+            if (pairing?.generation !== generation || busy) return;
+            pairing = null;
+            el("pair-actions").replaceChildren();
+            send("pair_cancel", {generation});
+          })
+        );
+      }
       renderTable();
     } else if (data.kind === "preview") {
       const generation = data.generation;
@@ -154,7 +173,8 @@ window.addEventListener("DOMContentLoaded", () => {
         button.disabled = !row.enabled;
         button.append(node("strong", row.teams || row.label));
         if (row.detail) button.append(node("span", row.detail));
-        if (row.date) button.append(node("small", row.date));
+        const identity = [row.date, row.map_id ? "地图编号 " + row.map_id : ""].filter(Boolean).join(" · ");
+        if (identity) button.append(node("small", identity));
         if (data.selected === index && row.enabled) button.autofocus = true;
         button.addEventListener("click", () => {
           if (preview?.generation !== generation || busy || !row.enabled) return;
@@ -181,7 +201,7 @@ window.addEventListener("DOMContentLoaded", () => {
       }
     } else if (data.kind === "jobs") {
       jobClosed();
-      history = data.rows;
+      history = {generation:data.generation, rows:data.rows};
       renderTable();
     } else if (data.kind === "job") {
       job = {id:data.id, generation:data.generation};
@@ -225,8 +245,15 @@ window.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("button[data-action]").forEach(button => {
     button.addEventListener("click", () => {
       const action = button.dataset.action;
-      if (["jobs","pair_start","pair_poll","cancel"].includes(action)) selectionClosed();
-      if (["jobs","pair_start","pair_poll","clear_job"].includes(action)) jobClosed();
+      if (action === "jobs" && history) {
+        history = null;
+        jobClosed();
+        renderTable();
+        send("return_batch");
+        return;
+      }
+      if (["jobs","pair_start","cancel"].includes(action)) selectionClosed();
+      if (["jobs","pair_start","clear_job"].includes(action)) jobClosed();
       send(action);
     });
   });
