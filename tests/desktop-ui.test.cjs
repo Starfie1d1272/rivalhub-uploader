@@ -128,4 +128,8 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
   assert.equal(messages.length,replaced);
   el("recover-action").children[0].events.click();
   assert.deepEqual(messages.at(-1), {action:"recover",id:b,generation:10});
+  window.ui.render(job(a,11));
+  window.ui.render(waiting(12));
+  assert.equal(el("recover-action").children[0].disabled,true);
+  assert.ok(el("task-rows").querySelectorAll("button").every(button=>button.disabled));
 });

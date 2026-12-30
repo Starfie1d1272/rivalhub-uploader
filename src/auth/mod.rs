@@ -416,6 +416,12 @@ fn poll_for_with(
             {
                 return Err(AuthError::InvalidResponse);
             }
+            // A desktop upload binding needs the new active ID. Reject an old
+            // response before replacing any earlier credential; the CLI's
+            // explicitly unbound legacy read remains supported.
+            if owner.is_some() && active_pairing_id.is_none() {
+                return Err(AuthError::NoPairingIdentity);
+            }
             // Preserve retryability if storage errors or a process stop occur;
             // the server repeats identical credentials within the intent TTL.
             store.write(wire.site(), Item::Active, &access_token)?;

@@ -35,7 +35,7 @@ window.addEventListener("DOMContentLoaded", () => {
     el("start").disabled = el("repair").disabled = el("site-open").disabled = busy || batchActive || !!pairing;
     for (const button of el("pair-actions").querySelectorAll("button")) button.disabled = busy;
     el("jobs").disabled = busy || batchActive || !!pairing;
-    for (const button of el("recover-action").querySelectorAll("button")) button.disabled = busy || batchActive;
+    for (const button of el("recover-action").querySelectorAll("button")) button.disabled = busy || batchActive || !!pairing;
     for (const button of el("skip-action").querySelectorAll("button")) button.disabled = busy;
     el("cancel").hidden = !cancellable && !batchActive;
     el("cancel").disabled = busy && !cancellable;
@@ -48,7 +48,7 @@ window.addEventListener("DOMContentLoaded", () => {
       }
     }
     for (const button of el("task-rows").querySelectorAll("button")) {
-      button.disabled = busy || batchActive;
+      button.disabled = busy || batchActive || !!pairing;
     }
   }
   function node(tag, value, className) {
@@ -94,7 +94,7 @@ window.addEventListener("DOMContentLoaded", () => {
         phase.append(node("span", labels[row.phase] || row.phase, "badge " + badge));
         result.append(node("p", row.message || (row.phase === "waiting" ? "等待处理" : ""), row.phase === "failed" ? "action" : "result"));
         const generation = batch.generation;
-        const allowed = () => batch?.generation === generation && !busy && !activeBatch();
+        const allowed = () => batch?.generation === generation && !busy && !activeBatch() && !pairing;
         if (row.job_id) {
           result.append(actionButton("查看回执", () => {
             if (!allowed()) return;
@@ -213,7 +213,7 @@ window.addEventListener("DOMContentLoaded", () => {
       if (Object.hasOwn(choices, data.next)) {
         const context = job;
         el("recover-action").append(actionButton(choices[data.next], () => {
-          if (job !== context || busy || activeBatch()) return;
+          if (job !== context || busy || activeBatch() || pairing) return;
           jobClosed();
           send("recover", context);
         }));

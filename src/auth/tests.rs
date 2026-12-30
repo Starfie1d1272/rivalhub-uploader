@@ -564,3 +564,39 @@ fn expired_intent_and_replaced_legacy_token_do_not_destroy_unrelated_authorizati
         Err(AuthError::NoPairingIdentity)
     ));
 }
+
+#[test]
+fn desktop_legacy_authorization_without_active_id_keeps_previous_valid_binding() {
+    let (site, worker) = site_server(vec![start, authorized_legacy]);
+    let wire = Wire::new(site.clone());
+    let vault = TestVault::default();
+    let earlier = "earlier-active-token";
+    let identity = serde_json::to_string(&StoredIdentity {
+        pairing_id: ACTIVE_ID.into(),
+        token_fingerprint: fingerprint(earlier),
+    })
+    .unwrap();
+    vault.write(&site, Item::Active, earlier).unwrap();
+    vault.write(&site, Item::Identity, &identity).unwrap();
+    start_with(&wire, &vault).unwrap();
+    let pending = vault.read(&site, Item::Pending).unwrap().unwrap();
+
+    assert_eq!(
+        poll_for_with(&wire, &vault, Some((INTENT_ID, &PairingPermit::new()))),
+        Err(AuthError::NoPairingIdentity)
+    );
+    assert_eq!(
+        vault.read(&site, Item::Active).unwrap().as_deref(),
+        Some(earlier)
+    );
+    assert_eq!(
+        vault.read(&site, Item::Identity).unwrap().as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(
+        vault.read(&site, Item::Pending).unwrap().as_deref(),
+        Some(pending.as_str())
+    );
+    assert_eq!(bound_credential(&site, &vault).unwrap().1, earlier);
+    worker.join().unwrap();
+}
