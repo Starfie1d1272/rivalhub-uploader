@@ -55,6 +55,6 @@ wry = { version = "0.58.2", default-features = false, optional = true }
 zip = { version = "9.10.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-keyring-legacy = { package = "keyring", version = "=3.6.3", default-features = false, features = ["windows-native"] }
+keyring-legacy = { package = "keyring", version = "=4.2.0", default-features = false, features = ["windows-native"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-keyring-legacy = { package = "keyring", version = "=3.6.3", default-features = false, features = ["apple-native"] }
+keyring-legacy = { package = "keyring", version = "=4.2.0", default-features = false, features = ["apple-native"] }
