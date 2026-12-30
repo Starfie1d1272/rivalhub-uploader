@@ -120,3 +120,74 @@ fn public_map_at_unicode_path() {
     assert_eq!(combat["status"], "partial");
     assert!(combat["report"].get("facts").is_none());
 }
+
+#[test]
+#[ignore = "supply the pinned public file in UPLOADER_PUBLIC_FIXTURE"]
+fn plan_a_real_public_map_against_an_offline_directory() {
+    let dir = Temp::new();
+    let zip = dir.0.join("鍙ゅ牎 瀵瑰眬.zip");
+    fs::copy(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap(), &zip).unwrap();
+    let p = zip.as_os_str();
+    let combat = cli(
+        &[
+            OsStr::new("analyze"),
+            p,
+            OsStr::new("--request"),
+            OsStr::new("combat"),
+        ],
+        0,
+    );
+    let facts = &combat["report"]["combat"];
+    let score_a = facts["match"]["teamAScore"].as_u64().unwrap();
+    let score_b = facts["match"]["teamBScore"].as_u64().unwrap();
+    assert_eq!(score_a.abs_diff(score_b), 3);
+    assert_eq!(score_a + score_b, 23);
+
+    let mut catalog: Value =
+        serde_json::from_str(include_str!("fixtures/directory-v1.json")).unwrap();
+    let event = &mut catalog["events"][0];
+    let mut lineup = Vec::new();
+    for (team_index, website_team) in ["teamB", "teamA"].into_iter().enumerate() {
+        let team = &mut event["teams"][team_index];
+        let obs = facts["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["team"] == website_team);
+        for (member, observed) in team["players"].as_array_mut().unwrap().iter_mut().zip(obs) {
+            member["steamId64"] = observed["steamId64"].clone();
+            lineup.push(member.clone());
+        }
+    }
+    let official = &mut event["series"][0]["maps"][0];
+    let map_id = official["id"].as_str().unwrap().to_owned();
+    official["scoreA"] = serde_json::json!(score_b);
+    official["scoreB"] = serde_json::json!(score_a);
+    official["lineup"] = serde_json::json!(lineup);
+    let path = dir.0.join("鏈湴 鐩綍.json");
+    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+
+    let args = [
+        OsStr::new("plan"),
+        p,
+        OsStr::new("--directory"),
+        path.as_os_str(),
+    ];
+    let result = cli(&args, 0);
+    assert_eq!(result["report"]["disposition"], "selected");
+    assert_eq!(result["report"]["selectedMatchMapId"], map_id);
+    assert_eq!(result["report"]["candidates"][0]["direction"], "reversed");
+    assert_eq!(result["report"]["candidates"][0]["starterOverlap"], 10);
+
+    let stale = [
+        args.as_slice(),
+        &[
+            OsStr::new("--map-id"),
+            OsStr::new(&map_id),
+            OsStr::new("--revision"),
+            OsStr::new("stale"),
+        ],
+    ]
+    .concat();
+    assert_eq!(cli(&stale, 3)["report"]["disposition"], "stale_revision");
+}

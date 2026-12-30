@@ -1,6 +1,7 @@
 //! Offline application service shared by the CLI and future desktop host.
 
 mod analysis;
+pub mod evidence;
 
 pub use analysis::{InputError, analyze, inspect, max_zip_bytes};
 pub use cs2_demo_analysis::{

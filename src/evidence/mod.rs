@@ -1,0 +1,144 @@
+//! Offline website identity boundary. No credentials or network writes.
+mod matching;
+mod request;
+pub use matching::{
+    Candidate, Direction, Disposition, ObservedMap, Participant, Plan, Resolution, Selection, plan,
+};
+pub use request::{PreparedRequest, RequestError, prepare_request};
+use serde::{Deserialize, Serialize};
+
+pub const DIRECTORY_SCHEMA: &str = "rivalhub-dak-events/1";
+pub const EVIDENCE_SCHEMA: &str = "rivalhub-demo-evidence/1";
+pub const RIVALHUB_REVISION: &str = "03ee79f738c54727d853a5adeefb7c6cec98b606";
+pub const EVIDENCE_SCHEMA_SHA256: &str =
+    "d10e8c59c2ea459a434d5b86631c93ce9487da3c03100d1cefe4f4d9ff112624";
+
+/// Projection of the fields used for selection. Unknown optional site fields
+/// do not make a directory snapshot unreadable.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Directory {
+    contract_version: String,
+    events: Vec<Event>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    season_id: String,
+    teams: Vec<EventTeam>,
+    series: Vec<Series>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventTeam {
+    key: String,
+    players: Vec<RosterMember>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RosterMember {
+    entry_id: String,
+    user_id: String,
+    event_roster_member_id: String,
+    steam_id64: String,
+    is_starter: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Series {
+    id: String,
+    stage_key: String,
+    status: String,
+    #[serde(default)]
+    is_forfeit: bool,
+    entry_a_id: String,
+    entry_b_id: String,
+    maps: Vec<WebsiteMap>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebsiteMap {
+    id: String,
+    order: u8,
+    map_name: String,
+    score_a: Option<u32>,
+    score_b: Option<u32>,
+    completed_at: Option<String>,
+    evidence_revision: String,
+    target: Target,
+    #[serde(default)]
+    lineup: Vec<RosterMember>,
+    demo_status: String,
+    import_id: Option<String>,
+    demo_sha256: Option<String>,
+    has_archive: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    pub season_id: String,
+    pub stage_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_run_id: Option<String>,
+    pub match_id: String,
+    pub match_map_id: String,
+    pub map_order: u8,
+    pub entry_a_id: String,
+    pub entry_b_id: String,
+    pub expected_map_name: String,
+    pub evidence_revision: String,
+}
+
+fn valid_guid(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn valid_steam(s: &str) -> bool {
+    s.len() == 17 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum PlanInputError {
+    Archive(crate::InputError),
+    Directory(crate::InputError),
+    InvalidDirectory,
+    BlockedAnalysis,
+}
+
+/// CLI and desktop callers can share the same read-only planning operation.
+pub fn plan_file(
+    archive: &std::path::Path,
+    snapshot: &std::path::Path,
+    fixed: Option<Selection<'_>>,
+) -> Result<Plan, PlanInputError> {
+    let catalog = crate::analysis::read_file_bounded(snapshot, MAX_DIRECTORY_BYTES)
+        .map_err(PlanInputError::Directory)?;
+    let catalog = serde_json::from_slice(&catalog).map_err(|_| PlanInputError::InvalidDirectory)?;
+    let session = crate::analysis::analyze(archive, crate::Request::Combat)
+        .map_err(PlanInputError::Archive)?;
+    let observed =
+        ObservedMap::from_analysis(session.result()).ok_or(PlanInputError::BlockedAnalysis)?;
+    Ok(plan(&observed, &catalog, fixed))
+}
+
+#[cfg(test)]
+mod tests;

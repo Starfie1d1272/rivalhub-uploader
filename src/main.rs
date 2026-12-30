@@ -1,6 +1,10 @@
 mod contract;
 
 use contract::{Problem, emit};
+use rivalhub_uploader::evidence::{
+    DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, PlanInputError, Selection,
+    plan_file,
+};
 use rivalhub_uploader::{
     ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, Request, SEMANTIC_PROFILE, Severity,
     analyze, inspect, max_zip_bytes,
@@ -17,6 +21,9 @@ Usage: rivalhub-uploader <command>
   inspect <file.zip> [--json]               Read the CS2DF manifest and list streams.
   analyze <file.zip> [--request full|combat] [--json]
                                             Analyze one map offline (default: full).
+
+  plan <file.zip> --directory <catalog.json> [--map-id ID --revision REV] [--json]
+                                            Plan offline against a saved directory.
 
 Every command except --help writes one JSON object to stdout.
 Pass raw DEMs through the official CS2DF exporter before analyzing.
@@ -73,6 +80,44 @@ fn analyze_command(path: &Path, request: Request) -> ExitCode {
     }
 }
 
+fn plan_command(path: &Path, directory: &Path, fixed: Option<Selection<'_>>) -> ExitCode {
+    match plan_file(path, directory, fixed) {
+        Ok(report) => {
+            let (status, exit) = match report.disposition {
+                Disposition::Selected | Disposition::Existing => ("ok", 0),
+                Disposition::DirectoryVersionUnsupported => ("blocked", 2),
+                _ => ("review", 3),
+            };
+            emit(
+                Report {
+                    command: "plan",
+                    status,
+                    report,
+                },
+                exit,
+            )
+        }
+        Err(PlanInputError::Archive(error)) => emit(Problem::input("plan", error), 2),
+        Err(error) => {
+            let (code, next_action) = match error {
+                PlanInputError::Directory(_) | PlanInputError::InvalidDirectory => (
+                    "INVALID_DIRECTORY",
+                    "Provide a valid local RivalHub directory snapshot.",
+                ),
+                PlanInputError::BlockedAnalysis => {
+                    ("PLAN_NO_OBSERVATIONS", "Check the source ZIP with analyze.")
+                }
+                PlanInputError::Archive(_) => unreachable!(),
+            };
+            emit(
+                json!({ "command": "plan", "status": "error", "code": code,
+                "retryable": false, "nextAction": next_action }),
+                2,
+            )
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Interpret command syntax as text; pass original OS-native paths through.
@@ -99,11 +144,13 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan"],
+                "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
+                "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
                 "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes() },
                 "exitCodes": { "0": "complete", "2": "bad_arguments_or_input",
-                    "3": "requested_full_but_partial", "6": "output_error" },
+                    "3": "review_or_requested_full_but_partial", "6": "output_error" },
             }),
             0,
         ),
@@ -114,12 +161,35 @@ fn main() -> ExitCode {
             Some("combat") => analyze_command(Path::new(path), Request::Combat),
             _ => emit(Problem::argument("analyze"), 2),
         },
-        (Some(command @ ("analyze" | "inspect" | "schema" | "version")), _) => {
+        (Some("plan"), [path, flag, snapshot]) if flag == "--directory" => {
+            plan_command(Path::new(path), Path::new(snapshot), None)
+        }
+        (Some("plan"), [path, flag, snapshot, id_flag, id, rev_flag, rev])
+            if flag == "--directory" && id_flag == "--map-id" && rev_flag == "--revision" =>
+        {
+            match (id.to_str(), rev.to_str()) {
+                (Some(match_map_id), Some(revision))
+                    if !match_map_id.is_empty() && !revision.is_empty() =>
+                {
+                    plan_command(
+                        Path::new(path),
+                        Path::new(snapshot),
+                        Some(Selection {
+                            match_map_id,
+                            revision,
+                        }),
+                    )
+                }
+                _ => emit(Problem::argument("plan"), 2),
+            }
+        }
+        (Some(command @ ("analyze" | "inspect" | "plan" | "schema" | "version")), _) => {
             // Only a fixed command name is emitted, never supplied paths or arguments.
             let known = match command {
                 "analyze" => "analyze",
                 "inspect" => "inspect",
                 "schema" => "schema",
+                "plan" => "plan",
                 _ => "version",
             };
             emit(Problem::argument(known), 2)
