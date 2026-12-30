@@ -394,7 +394,7 @@ impl JobStore {
             idempotency_key: None,
             existing_import: Some(existing.clone()),
         };
-        self.publish(directory, manifest, existing.target, None)
+        self.publish(directory, manifest, existing.target, None, None)
     }
 }
 
