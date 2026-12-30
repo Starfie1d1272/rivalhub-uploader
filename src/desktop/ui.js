@@ -86,11 +86,11 @@ window.addEventListener("DOMContentLoaded", () => {
           send("inspect", {index});
         }));
       } else {
-        if (row.match) name.append(node("p", row.match));
+        name.append(node("p", row.match || "等待识别队伍和地图"));
         name.append(node("small", row.job_id ? "任务编号 " + row.job_id : "本次编号 " + row.id, "diagnostic"));
         const badge = row.phase === "unconfirmed" ? "needs_attention" : row.phase;
         phase.append(node("span", labels[row.phase] || row.phase, "badge " + badge));
-        result.append(node("p", row.message || "", row.phase === "failed" ? "action" : "result"));
+        result.append(node("p", row.message || (row.phase === "waiting" ? "等待处理" : ""), row.phase === "failed" ? "action" : "result"));
         const generation = batch.generation;
         const allowed = () => batch?.generation === generation && !busy && !activeBatch();
         if (row.job_id) {
