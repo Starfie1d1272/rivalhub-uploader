@@ -629,7 +629,7 @@ impl OwnedDirectory {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
         };
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: the handle stays open, was opened with DELETE access, and
         // the fixed-size immutable structure matches this information class.
         let deleted = unsafe {
