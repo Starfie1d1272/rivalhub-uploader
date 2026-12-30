@@ -138,6 +138,8 @@ pub struct JobStore {
 }
 
 pub struct PreparedMap {
+    // Released before the normal TempDir destructor on cancel/expiry.
+    preview_lease: Option<File>,
     directory: tempfile::TempDir,
     session: AnalysisSession,
 }
@@ -188,7 +190,11 @@ impl JobStore {
             .map_err(|_| JobError::Storage)?;
         write_new(&directory.path().join("map.zip"), &bytes)?;
         let session = cs2_demo_analysis::reader::analyze_session(&bytes, Request::Full);
-        Ok(PreparedMap { directory, session })
+        Ok(PreparedMap {
+            preview_lease: None,
+            directory,
+            session,
+        })
     }
 
     pub fn prepare_dem(&self, demo: &Path, exporter: &Path) -> Result<PreparedMap, JobError> {
@@ -204,6 +210,7 @@ impl JobStore {
         let prepared = exporter::prepare_dem_in(demo, exporter, &self.root, cancelled)
             .map_err(JobError::Export)?;
         Ok(PreparedMap {
+            preview_lease: None,
             directory: prepared.directory,
             session: prepared.session,
         })
@@ -295,7 +302,13 @@ impl JobStore {
             idempotency_key: Some(request.idempotency_key.clone()),
             existing_import: None,
         };
-        self.publish(map.directory, manifest, target, Some(request))
+        self.publish(
+            map.directory,
+            manifest,
+            target,
+            Some(request),
+            map.preview_lease,
+        )
     }
 
     fn publish(
@@ -304,6 +317,7 @@ impl JobStore {
         manifest: JobManifest,
         target: Target,
         request: Option<PreparedRequest>,
+        preview_lease: Option<File>,
     ) -> Result<PreparedJob, JobError> {
         let bytes = serde_json::to_vec(&manifest).map_err(|_| JobError::Integrity)?;
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -314,6 +328,9 @@ impl JobStore {
             write_new(&directory.path().join("request.json"), &r.body)?;
         }
         write_new(&directory.path().join("job.json"), &bytes)?;
+        // From here on staging is never preview-cleanup eligible, even if
+        // publication is interrupted. Close the lease before Windows rename.
+        drop(preview_lease);
         let final_path = self.root.join(&id);
         let job = PreparedJob {
             id,

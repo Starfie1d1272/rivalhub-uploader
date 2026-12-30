@@ -1177,6 +1177,15 @@ fn desktop_preview_freezes_the_same_job_as_the_cli_after_explicit_choice() {
             .unwrap()
             .all(|entry| entry.unwrap().file_name().len() != 64)
     );
+    let stage = fs::read_dir(temporary.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with(".pending-"))
+        .expect("preview has staged its private ZIP copy");
+    assert_eq!(
+        store.cleanup_preview(&stage, true).unwrap().disposition,
+        crate::job::cleanup::preview::Disposition::Active
+    );
     // Only the host-owned frozen snapshot survives. Preparing the selected
     // candidate must not reopen or analyze the input a second time.
     fs::remove_file(selected_file).unwrap();

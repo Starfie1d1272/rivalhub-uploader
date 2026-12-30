@@ -120,6 +120,18 @@ fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
     let orphan = root.path().join(".pending-legacy");
     fs::create_dir(&orphan).unwrap();
     fs::write(orphan.join("map.zip"), owned).unwrap();
+    let legacy = cli(
+        &[
+            OsStr::new("cleanup-preview"),
+            orphan.file_name().unwrap(),
+            OsStr::new("--job-root"),
+            root.path().as_os_str(),
+            OsStr::new("--apply"),
+        ],
+        0,
+    );
+    assert_eq!(legacy["report"]["disposition"], "preserved");
+    assert_eq!(fs::read(orphan.join("map.zip")).unwrap(), owned);
     let known = ArchiveProgress::Verified {
         receipt: ArchiveReceipt {
             status: ArchiveStatus::AlreadyStored,
