@@ -138,7 +138,10 @@ pub struct JobStore {
 }
 
 pub struct PreparedMap {
+    // Fields drop in declaration order: cancel/expiry must finish deleting
+    // the private stage before releasing its external sidecar lease.
     directory: tempfile::TempDir,
+    preview_lease: Option<File>,
     session: AnalysisSession,
 }
 
@@ -188,7 +191,11 @@ impl JobStore {
             .map_err(|_| JobError::Storage)?;
         write_new(&directory.path().join("map.zip"), &bytes)?;
         let session = cs2_demo_analysis::reader::analyze_session(&bytes, Request::Full);
-        Ok(PreparedMap { directory, session })
+        Ok(PreparedMap {
+            preview_lease: None,
+            directory,
+            session,
+        })
     }
 
     pub fn prepare_dem(&self, demo: &Path, exporter: &Path) -> Result<PreparedMap, JobError> {
@@ -204,6 +211,7 @@ impl JobStore {
         let prepared = exporter::prepare_dem_in(demo, exporter, &self.root, cancelled)
             .map_err(JobError::Export)?;
         Ok(PreparedMap {
+            preview_lease: None,
             directory: prepared.directory,
             session: prepared.session,
         })
@@ -295,7 +303,13 @@ impl JobStore {
             idempotency_key: Some(request.idempotency_key.clone()),
             existing_import: None,
         };
-        self.publish(map.directory, manifest, target, Some(request))
+        self.publish(
+            map.directory,
+            manifest,
+            target,
+            Some(request),
+            map.preview_lease,
+        )
     }
 
     fn publish(
@@ -304,6 +318,7 @@ impl JobStore {
         manifest: JobManifest,
         target: Target,
         request: Option<PreparedRequest>,
+        preview_lease: Option<File>,
     ) -> Result<PreparedJob, JobError> {
         let bytes = serde_json::to_vec(&manifest).map_err(|_| JobError::Integrity)?;
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -314,6 +329,9 @@ impl JobStore {
             write_new(&directory.path().join("request.json"), &r.body)?;
         }
         write_new(&directory.path().join("job.json"), &bytes)?;
+        // Keep the external lease through the final rename; cleanup must not
+        // acquire directory handles while this publication is active.
+        let _preview_lease = preview_lease;
         let final_path = self.root.join(&id);
         let job = PreparedJob {
             id,
@@ -681,7 +699,7 @@ pub(crate) mod tests {
     }
     pub(super) fn binding() -> JobBinding {
         JobBinding {
-            site_origin: "https://example.invalid".into(),
+            site_origin: "http://127.0.0.1:9".into(),
             pairing_id: "11111111-1111-4111-8111-111111111111".into(),
         }
     }

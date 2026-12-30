@@ -539,12 +539,15 @@ fn rejected_and_unconfirmed_responses_never_create_or_guess_receipts() {
 
 #[test]
 fn candidate_mutations_open_no_connection_for_remote_or_unbound_identity() {
-    let remote = Site::parse("https://example.org").unwrap();
     let vault = TestVault::default();
-    assert!(matches!(
-        AuthorizedTransport::isolated_with(remote, &vault),
-        Err(AuthError::MutationRequiresLoopback)
-    ));
+    #[cfg(not(feature = "private-candidate"))]
+    {
+        let remote = Site::parse("https://example.org").unwrap();
+        assert!(matches!(
+            AuthorizedTransport::isolated_with(remote, &vault),
+            Err(AuthError::MutationRequiresLoopback)
+        ));
+    }
     let local = Site::parse("http://127.0.0.1:1").unwrap();
     vault.write(&local, Item::Active, BEARER).unwrap();
     assert!(matches!(
@@ -1176,6 +1179,17 @@ fn desktop_preview_freezes_the_same_job_as_the_cli_after_explicit_choice() {
         fs::read_dir(temporary.path())
             .unwrap()
             .all(|entry| entry.unwrap().file_name().len() != 64)
+    );
+    let stage = fs::read_dir(temporary.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .find(|name| name.starts_with(".pending-"))
+        .expect("preview has staged its private ZIP copy");
+    assert_eq!(
+        store.cleanup_preview(&stage, true).unwrap().disposition,
+        crate::job::cleanup::preview::Disposition::Active
     );
     // Only the host-owned frozen snapshot survives. Preparing the selected
     // candidate must not reopen or analyze the input a second time.

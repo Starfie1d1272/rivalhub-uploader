@@ -1,5 +1,5 @@
-//! Credential Manager and Keychain only; use the legacy active item name and
-//! wire value so an installed uploader can share the same authorized origin.
+//! Credential Manager and Keychain only. The normal build retains the legacy
+//! active item name and wire value. The private package uses its own namespace.
 use super::{AuthError, Site};
 
 #[derive(Clone, Copy)]
@@ -38,13 +38,18 @@ pub(super) fn fingerprint(value: impl AsRef<[u8]>) -> String {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn credential_names(site: &Site, item: Item) -> (&'static str, String) {
-    const ACTIVE: &str = "com.starfie1d.rivalhub-demo-uploader";
-    const PENDING: &str = "com.starfie1d.rivalhub-demo-uploader.pending";
-    const IDENTITY: &str = "com.starfie1d.rivalhub-demo-uploader.active";
-    let service = match item {
-        Item::Active => ACTIVE,
-        Item::Pending => PENDING,
-        Item::Identity => IDENTITY,
+    let service = if cfg!(feature = "private-candidate") {
+        match item {
+            Item::Active => "com.starfie1d.rivalhub-demo-uploader.candidate",
+            Item::Pending => "com.starfie1d.rivalhub-demo-uploader.candidate.pending",
+            Item::Identity => "com.starfie1d.rivalhub-demo-uploader.candidate.active",
+        }
+    } else {
+        match item {
+            Item::Active => "com.starfie1d.rivalhub-demo-uploader",
+            Item::Pending => "com.starfie1d.rivalhub-demo-uploader.pending",
+            Item::Identity => "com.starfie1d.rivalhub-demo-uploader.active",
+        }
     };
     (service, fingerprint(site.origin()))
 }
@@ -162,15 +167,19 @@ pub(super) fn windows_persist(site: &Site, item: Item) -> Option<u32> {
     Some(persist)
 }
 
-/// Pairing mutates two separate OS credential entries, one of which already
-/// exists in the legacy product. Serialize our mutations across processes.
+/// Serialize mutations between the CLI and desktop of the same build lane.
 /// The lock file contains no content, token, website name or account.
 pub(super) fn mutation_lock() -> Result<std::fs::File, AuthError> {
+    let filename = if cfg!(feature = "private-candidate") {
+        "rivalhub-uploader-private-candidate-pairing.lock"
+    } else {
+        "rivalhub-uploader-native-pairing.lock"
+    };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(std::env::temp_dir().join("rivalhub-uploader-native-pairing.lock"))
+        .open(std::env::temp_dir().join(filename))
         .map_err(|_| AuthError::CredentialUnavailable)?;
     file.try_lock().map_err(|_| AuthError::CredentialBusy)?;
     Ok(file)

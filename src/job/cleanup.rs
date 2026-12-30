@@ -8,6 +8,7 @@ use super::{
         parse_state, read_state,
     },
 };
+pub mod preview;
 use serde::Serialize;
 use std::{
     fs::{self, File},

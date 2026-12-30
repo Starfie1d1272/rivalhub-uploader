@@ -10,7 +10,9 @@ default-run = "rivalhub-uploader"
 resolver = "3"
 
 [features]
-desktop = ["dep:rfd", "dep:tao", "dep:wry", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
+# Only the disposable native artifacts enable this; the default CLI is unchanged.
+private-candidate = []
+desktop = ["dep:base64", "dep:rfd", "dep:tao", "dep:wry", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
 
 [[bin]]
 name = "rivalhub-uploader-desktop"
@@ -42,6 +44,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 ureq = { version = "3.3", default-features = false, features = ["native-tls-no-default"] }
+base64 = { version = "0.23.1", optional = true }
 rfd = { version = "0.16.0", default-features = false, optional = true }
 tao = { version = "0.38.0", default-features = false, features = ["rwh_06"], optional = true }
 wry = { version = "0.58.2", default-features = false, optional = true }

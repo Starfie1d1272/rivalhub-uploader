@@ -215,6 +215,83 @@ fn actual_loopback_pairing_wire_scopes_tokens_and_revokes_the_active_id() {
 }
 
 #[test]
+fn desktop_cancel_fences_inflight_response_and_only_removes_its_intent() {
+    // The server receives a real poll and cancels its permit before sending
+    // either a successful credential or expiry response. Use an isolated
+    // in-memory vault so the user's native credentials remain untouched.
+    for expired in [false, true] {
+        let permit = PairingPermit::new();
+        let remote_permit = permit.clone();
+        type Step = Box<dyn FnOnce(&str, Request) -> (u16, &'static str, Value) + Send>;
+        let steps: Vec<Step> = vec![
+            Box::new(start),
+            Box::new(move |origin, request| {
+                remote_permit.cancel();
+                if expired {
+                    check_poll(request);
+                    (200, "", json!({"status":"expired"}))
+                } else {
+                    authorized(origin, request)
+                }
+            }),
+        ];
+        let (site, server) = site_server_with(steps);
+        let wire = Wire::new(site.clone());
+        let vault = TestVault::default();
+        let earlier = "earlier-active-token";
+        let identity = serde_json::to_string(&StoredIdentity {
+            pairing_id: ACTIVE_ID.into(),
+            token_fingerprint: fingerprint(earlier),
+        })
+        .unwrap();
+        vault.write(&site, Item::Active, earlier).unwrap();
+        vault.write(&site, Item::Identity, &identity).unwrap();
+
+        let started = start_with(&wire, &vault).unwrap();
+        assert_eq!(started.pairing_id(), INTENT_ID);
+        assert_eq!(started.expires_at(), EXPIRES);
+        let pending = vault.read(&site, Item::Pending).unwrap().unwrap();
+        assert_eq!(
+            poll_for_with(&wire, &vault, Some((ACTIVE_ID, &permit))),
+            Err(AuthError::NoPairingIntent)
+        );
+        cancel_pending_with(&site, &vault, ACTIVE_ID).unwrap();
+        assert_eq!(
+            vault.read(&site, Item::Pending).unwrap().as_deref(),
+            Some(pending.as_str())
+        );
+
+        assert_eq!(
+            poll_for_with(&wire, &vault, Some((INTENT_ID, &permit))),
+            Err(AuthError::PairingCancelled)
+        );
+        assert!(!permit.is_active());
+        assert_eq!(
+            poll_for_with(&wire, &vault, Some((INTENT_ID, &permit))),
+            Err(AuthError::PairingCancelled)
+        );
+        assert_eq!(
+            vault.read(&site, Item::Pending).unwrap().as_deref(),
+            Some(pending.as_str())
+        );
+        assert_eq!(
+            vault.read(&site, Item::Active).unwrap().as_deref(),
+            Some(earlier)
+        );
+        assert_eq!(
+            vault.read(&site, Item::Identity).unwrap().as_deref(),
+            Some(identity.as_str())
+        );
+
+        cancel_pending_with(&site, &vault, INTENT_ID).unwrap();
+        cancel_pending_with(&site, &vault, INTENT_ID).unwrap();
+        assert!(vault.read(&site, Item::Pending).unwrap().is_none());
+        assert_eq!(bound_credential(&site, &vault).unwrap().1, earlier);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn old_response_still_reads_directory_without_claiming_an_active_pairing_id() {
     let (site, worker) = site_server(vec![start, authorized_legacy, events]);
     let wire = Wire::new(site.clone());
@@ -242,6 +319,7 @@ fn old_response_still_reads_directory_without_claiming_an_active_pairing_id() {
 fn forbidden_redirect_and_invalid_approval_link_never_cross_the_origin() {
     assert!(Site::parse("http://rivalhub.example").is_err());
     assert!(Site::parse("https://username:secret@rivalhub.example").is_err());
+    #[cfg(not(feature = "private-candidate"))]
     assert_eq!(
         Site::parse("HTTPS://RivalHub.Example:443")
             .unwrap()
@@ -485,4 +563,40 @@ fn expired_intent_and_replaced_legacy_token_do_not_destroy_unrelated_authorizati
         bound_credential(&site, &vault),
         Err(AuthError::NoPairingIdentity)
     ));
+}
+
+#[test]
+fn desktop_legacy_authorization_without_active_id_keeps_previous_valid_binding() {
+    let (site, worker) = site_server(vec![start, authorized_legacy]);
+    let wire = Wire::new(site.clone());
+    let vault = TestVault::default();
+    let earlier = "earlier-active-token";
+    let identity = serde_json::to_string(&StoredIdentity {
+        pairing_id: ACTIVE_ID.into(),
+        token_fingerprint: fingerprint(earlier),
+    })
+    .unwrap();
+    vault.write(&site, Item::Active, earlier).unwrap();
+    vault.write(&site, Item::Identity, &identity).unwrap();
+    start_with(&wire, &vault).unwrap();
+    let pending = vault.read(&site, Item::Pending).unwrap().unwrap();
+
+    assert_eq!(
+        poll_for_with(&wire, &vault, Some((INTENT_ID, &PairingPermit::new()))),
+        Err(AuthError::NoPairingIdentity)
+    );
+    assert_eq!(
+        vault.read(&site, Item::Active).unwrap().as_deref(),
+        Some(earlier)
+    );
+    assert_eq!(
+        vault.read(&site, Item::Identity).unwrap().as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(
+        vault.read(&site, Item::Pending).unwrap().as_deref(),
+        Some(pending.as_str())
+    );
+    assert_eq!(bound_credential(&site, &vault).unwrap().1, earlier);
+    worker.join().unwrap();
 }

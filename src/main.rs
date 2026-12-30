@@ -72,6 +72,8 @@ Usage: rivalhub-uploader <command>
   resume <job-id> --job-root DIR [--json]     Reopen the exact frozen job offline.
   cleanup <job-id> --job-root DIR [--apply] [--json]
                                             Preview or remove one expired, confirmed local ZIP copy.
+  cleanup-preview <staging-id> --job-root DIR [--apply] [--json]
+                                            Preview or reclaim one expired unpublished preview ZIP.
   submit <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
                                             Submit the frozen job to the isolated site.
   resume <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
@@ -226,6 +228,9 @@ fn auth_problem(command: &'static str, error: AuthError) -> ExitCode {
 
 fn auth_outcome(command: &'static str, error: AuthError) -> Outcome {
     let next_action = match error {
+        AuthError::InvalidSite if cfg!(feature = "private-candidate") => {
+            "Use an isolated origin on 127.0.0.1 or [::1]."
+        }
         AuthError::InvalidSite => "Use an HTTPS site origin or a loopback development server.",
         AuthError::MutationRequiresLoopback => {
             "Use the isolated loopback site; production submission is not enabled."
@@ -699,6 +704,24 @@ fn cleanup_command(id: &OsString, root: &OsString, apply: bool) -> ExitCode {
     }
 }
 
+fn cleanup_preview_command(id: &OsString, root: &OsString, apply: bool) -> ExitCode {
+    const COMMAND: &str = "cleanup-preview";
+    let Some(id) = id.to_str() else {
+        return emit(Problem::argument(COMMAND), 2);
+    };
+    match JobStore::open(Path::new(root))
+        .map_err(StateError::Job)
+        .and_then(|store| store.cleanup_preview(id, apply))
+    {
+        Ok(report) => emit(
+            json!({"command":COMMAND,"status":"ok","cleanupSchema":job::cleanup::preview::SCHEMA,
+                "mode":if apply {"apply"} else {"preview"},"stagingId":id,"report":report}),
+            0,
+        ),
+        Err(error) => emit_outcome(state_problem(COMMAND, error)),
+    }
+}
+
 fn isolated_command(
     command: &'static str,
     id: &OsString,
@@ -757,8 +780,9 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume", "submit", "archive retry", "batch", "cleanup"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume", "submit", "archive retry", "batch", "cleanup", "cleanup-preview"],
                 "cleanup":{"schema":job::cleanup::SCHEMA,"retentionSeconds":job::cleanup::RETENTION_SECONDS},
+                "cleanupPreview":{"schema":job::cleanup::preview::SCHEMA,"retentionSeconds":job::cleanup::preview::RETENTION_SECONDS},
                 "batch":{"mode":"ndjson","maxLineBytes":batch::MAX_LINE_BYTES},
                 "jobSchema":job::JOB_SCHEMA, "stateSchema":job::state::STATE_SCHEMA,
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
@@ -795,6 +819,15 @@ fn main() -> ExitCode {
             cleanup_command(id, root, true)
         }
         (Some("cleanup"), _) => emit(Problem::argument("cleanup"), 2),
+        (Some("cleanup-preview"), [id, flag, root]) if flag == "--job-root" => {
+            cleanup_preview_command(id, root, false)
+        }
+        (Some("cleanup-preview"), [id, flag, root, apply])
+            if flag == "--job-root" && apply == "--apply" =>
+        {
+            cleanup_preview_command(id, root, true)
+        }
+        (Some("cleanup-preview"), _) => emit(Problem::argument("cleanup-preview"), 2),
         (Some("batch"), [file, root_flag, root, site_flag, site, isolated, ndjson])
             if root_flag == "--job-root"
                 && site_flag == "--site"

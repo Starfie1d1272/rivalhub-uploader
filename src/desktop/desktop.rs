@@ -1,6 +1,7 @@
 use crate::service::{Reply, Request, Service, View};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rivalhub_uploader::{
-    auth::Site,
+    auth::{PairingPermit, Site},
     job::{JobStore, state::Action},
 };
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use std::{
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::WindowBuilder,
 };
 
@@ -26,12 +27,17 @@ enum Command {
     Ready,
     Pick,
     PairStart,
-    PairOpen,
-    PairPoll,
+    PairOpen { generation: u64 },
+    PairCancel { generation: u64 },
+    OpenSite,
     Cancel,
     Submit { index: usize, generation: u64 },
+    Skip { generation: u64 },
+    InspectBatch { id: String, generation: u64 },
+    RetryBatch { id: String, generation: u64 },
     Jobs,
-    Inspect { index: usize },
+    Inspect { id: String, generation: u64 },
+    ReturnBatch,
     ClearJob,
     Recover { id: String, generation: u64 },
 }
@@ -39,7 +45,10 @@ enum Command {
 enum UiEvent {
     Command(Command),
     Reply(Reply),
-    BrowserOpened(bool),
+    BrowserOpened {
+        generation: Option<u64>,
+        opened: bool,
+    },
 }
 
 fn config(mut args: impl Iterator<Item = OsString>) -> Result<Service, ()> {
@@ -76,19 +85,30 @@ pub(crate) fn run() -> Result<(), ()> {
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("RivalHub · Demo 上传")
-        .with_inner_size(LogicalSize::new(780, 660))
-        .with_min_inner_size(LogicalSize::new(520, 480))
+        .with_title("RivalHub Demo Uploader")
+        .with_inner_size(LogicalSize::new(1080, 800))
+        .with_min_inner_size(LogicalSize::new(820, 640))
         .build(&event_loop)
         .map_err(|_| ())?;
     let proxy = event_loop.create_proxy();
     let mut web_context = wry::WebContext::new(Some(service.root.join("webview")));
+    let html = include_str!("index.html");
+    // WebView2 describes NavigateToString as a base64 data URI rather than
+    // about:blank. Only permit that exact native-owned document, never an
+    // arbitrary data URL or any remote/navigation destination.
+    let embedded = STANDARD.encode(html);
     let webview = wry::WebViewBuilder::new_with_web_context(&mut web_context)
         .with_incognito(true)
-        .with_html(include_str!("index.html"))
+        .with_html(html)
         .with_initialization_script(include_str!("ui.js"))
         // No subsequent navigation, new windows, custom protocol, or network.
-        .with_navigation_handler(|url| url == "about:blank")
+        .with_navigation_handler(move |url| {
+            url == "about:blank"
+                || url.split_once(',').is_some_and(|(header, body)| {
+                    header.eq_ignore_ascii_case("data:text/html;charset=utf-8;base64")
+                        && body == embedded
+                })
+        })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
             if request.body().len() > 256 {
@@ -116,10 +136,12 @@ pub(crate) fn run() -> Result<(), ()> {
     let mut busy = false;
     let mut closing = false;
     let mut approval = None::<String>;
+    let mut pairing = None::<(u64, PairingPermit)>;
+    let mut pair_generation = 0u64;
     let mut recovery = Presented::default();
     let mut opening_browser = false;
     let browser_result = event_loop.create_proxy();
-    let mut jobs = Vec::<String>::new();
+    let mut history = Presented::<Vec<String>>::default();
     let mut preview = Presented::default();
     let send_json = move |method: &str, value: serde_json::Value| {
         // Only fixed method names, and serialized host data as a single JSON
@@ -138,6 +160,9 @@ pub(crate) fn run() -> Result<(), ()> {
             } => {
                 preview.clear();
                 recovery.clear();
+                if let Some((_, permit)) = pairing.take() {
+                    permit.cancel();
+                }
                 shutdown(&cancel, &mut sender, &mut worker, !busy);
                 if busy {
                     closing = true;
@@ -165,8 +190,50 @@ pub(crate) fn run() -> Result<(), ()> {
                     };
                 }
                 match &mut view {
-                    View::Pair { .. } => approval = authorize_url,
-                    View::Jobs { rows } => jobs = rows.iter().map(|row| row.0.clone()).collect(),
+                    View::Pair {
+                        generation,
+                        waiting,
+                        cancelled,
+                        open_once,
+                        ..
+                    } => {
+                        if *generation == 0 {
+                            if pairing.is_some() {
+                                return;
+                            }
+                        } else if pairing.as_ref().is_none_or(|(id, permit)| {
+                            id != generation || (!permit.is_active() && !*cancelled)
+                        }) {
+                            return;
+                        }
+                        approval = authorize_url;
+                        if *open_once && let Some(url) = &approval {
+                            opening_browser = true;
+                            launch_browser(url.clone(), Some(*generation), &browser_result);
+                        }
+                        if !*waiting {
+                            pairing = None;
+                            approval = None;
+                            opening_browser = false;
+                        }
+                    }
+                    View::Batch {
+                        busy: batch_busy,
+                        active,
+                        ..
+                    } => {
+                        busy = *batch_busy;
+                        if active.is_none() {
+                            preview.clear();
+                        } else {
+                            recovery.clear();
+                            history.clear();
+                        }
+                    }
+                    View::Jobs { generation, rows } => {
+                        *generation =
+                            history.show(Some(rows.iter().map(|row| row.0.clone()).collect()));
+                    }
                     View::Job {
                         id,
                         next,
@@ -177,10 +244,16 @@ pub(crate) fn run() -> Result<(), ()> {
                             recovery.show(action(next).map(|action| (id.clone(), action)));
                     }
                     View::Preview {
-                        generation, rows, ..
+                        generation,
+                        row_id,
+                        rows,
+                        ..
                     } => {
-                        *generation = preview
-                            .show(Some(rows.iter().map(|row| row.enabled).collect::<Vec<_>>()));
+                        *generation = preview.show(Some((
+                            row_id.clone(),
+                            *generation,
+                            rows.iter().map(|row| row.enabled).collect::<Vec<_>>(),
+                        )));
                     }
                     View::PreviewExpired => preview.clear(),
                     View::Note { .. } => {
@@ -191,21 +264,31 @@ pub(crate) fn run() -> Result<(), ()> {
                 if done {
                     busy = false;
                 }
-                if !done && busy {
+                if !done && busy && !matches!(view, View::Batch { .. }) {
                     return;
                 }
                 if let Ok(data) = serde_json::to_value(view) {
                     send_json("render", data);
                 }
             }
-            Event::LoopDestroyed => shutdown(&cancel, &mut sender, &mut worker, true),
-            Event::UserEvent(UiEvent::BrowserOpened(opened)) => {
+            Event::LoopDestroyed => {
+                if let Some((_, permit)) = pairing.take() {
+                    permit.cancel();
+                }
+                shutdown(&cancel, &mut sender, &mut worker, true);
+            }
+            Event::UserEvent(UiEvent::BrowserOpened { generation, opened }) => {
+                if generation.is_some_and(|generation| {
+                    pairing.as_ref().is_none_or(|(id, _)| *id != generation)
+                }) {
+                    return;
+                }
                 opening_browser = false;
                 if !opened && !busy && !closing {
                     send_json("status", serde_json::json!("无法打开默认浏览器。"));
                 }
             }
-            Event::UserEvent(UiEvent::Command(Command::Cancel)) if busy => {
+            Event::UserEvent(UiEvent::Command(Command::Cancel)) if busy && pairing.is_none() => {
                 preview.clear();
                 cancel.store(true, Ordering::Relaxed);
                 send_json(
@@ -214,6 +297,14 @@ pub(crate) fn run() -> Result<(), ()> {
                 );
             }
             Event::UserEvent(UiEvent::Command(command)) if !busy && !closing => {
+                if pairing.is_some()
+                    && !matches!(
+                        command,
+                        Command::PairOpen { .. } | Command::PairCancel { .. }
+                    )
+                {
+                    return;
+                }
                 let (request, phase) = match command {
                     Command::Ready => {
                         send_json("site", serde_json::json!(origin));
@@ -223,62 +314,125 @@ pub(crate) fn run() -> Result<(), ()> {
                         approval = None;
                         preview.clear();
                         recovery.clear();
-                        (Request::PairStart, "正在发起配对…")
+                        history.clear();
+                        opening_browser = false;
+                        pair_generation = pair_generation.wrapping_add(1).max(1);
+                        let permit = PairingPermit::new();
+                        pairing = Some((pair_generation, permit.clone()));
+                        (
+                            Request::PairStart {
+                                generation: pair_generation,
+                                permit,
+                            },
+                            "正在发起配对…",
+                        )
                     }
-                    Command::PairOpen => {
-                        if let Some(url) = approval.clone().filter(|_| !opening_browser) {
+                    Command::PairOpen { generation } => {
+                        if pairing
+                            .as_ref()
+                            .is_some_and(|(id, permit)| *id == generation && permit.is_active())
+                            && let Some(url) = approval.clone().filter(|_| !opening_browser)
+                        {
                             opening_browser = true;
-                            let report = browser_result.clone();
-                            #[cfg(target_os = "macos")]
-                            std::thread::spawn(move || {
-                                let _ =
-                                    report.send_event(UiEvent::BrowserOpened(open_browser(&url)));
-                            });
-                            #[cfg(target_os = "windows")]
-                            let _ = report.send_event(UiEvent::BrowserOpened(open_browser(&url)));
+                            launch_browser(url, Some(generation), &browser_result);
                         }
                         return;
                     }
-                    Command::PairPoll => {
-                        preview.clear();
-                        recovery.clear();
-                        (Request::PairPoll, "正在确认授权…")
+                    Command::OpenSite => {
+                        if !opening_browser {
+                            opening_browser = true;
+                            // Always the prevalidated literal loopback origin.
+                            launch_browser(origin.clone(), None, &browser_result);
+                        }
+                        return;
+                    }
+                    Command::PairCancel { generation } => {
+                        let Some((id, permit)) = &pairing else { return };
+                        if *id != generation || !permit.is_active() {
+                            return;
+                        }
+                        permit.cancel();
+                        approval = None;
+                        (Request::PairCancel { generation }, "正在取消授权…")
                     }
                     Command::Pick => {
-                        let Some(path) = rfd::FileDialog::new()
+                        let Some(paths) = rfd::FileDialog::new()
                             .set_parent(&window)
                             .add_filter("CS2 Demo", &["dem", "zip"])
-                            .pick_file()
+                            .pick_files()
                         else {
                             return;
                         };
-                        preview.clear();
                         recovery.clear();
                         send_json("clearJob", serde_json::Value::Null);
-                        send_json("clearPreview", serde_json::Value::Null);
-                        (Request::Preview(path), "正在读取文件和匹配比赛…")
+                        (Request::Pick(paths), "正在读取文件与匹配比赛。")
                     }
                     Command::Submit { index, generation } => {
-                        if preview
-                            .accept(generation, |rows| rows.get(index) == Some(&true))
-                            .is_none()
+                        let Some((row, generation, _)) = preview
+                            .accept(generation, |(_, _, rows)| rows.get(index) == Some(&true))
+                        else {
+                            return;
+                        };
+                        recovery.clear();
+                        (
+                            Request::Submit {
+                                index,
+                                row,
+                                generation,
+                            },
+                            "正在复核比赛与上传。",
+                        )
+                    }
+                    Command::Skip { generation } => {
+                        let Some((row, generation, _)) = preview.accept(generation, |_| true)
+                        else {
+                            return;
+                        };
+                        (Request::Skip { row, generation }, "正在处理下一项。")
+                    }
+                    Command::InspectBatch { id, generation } => {
+                        recovery.clear();
+                        (
+                            Request::InspectBatch {
+                                row: id,
+                                generation,
+                            },
+                            "正在核对本地作业。",
+                        )
+                    }
+                    Command::RetryBatch { id, generation } => {
+                        recovery.clear();
+                        (
+                            Request::RetryBatch {
+                                row: id,
+                                generation,
+                            },
+                            "正在重新核对文件。",
+                        )
+                    }
+                    Command::Cancel => {
+                        preview.clear();
+                        send_json("clearPreview", serde_json::Value::Null);
+                        (Request::CancelBatch, "正在取消队列。")
+                    }
+                    Command::Jobs => {
+                        recovery.clear();
+                        (Request::Jobs, "正在读取本地任务…")
+                    }
+                    Command::Inspect { id, generation } => {
+                        if history.epoch != generation
+                            || history.active.as_ref().is_none_or(|ids| !ids.contains(&id))
                         {
                             return;
                         }
                         recovery.clear();
-                        (Request::Submit(index), "正在复核比赛和上传…")
-                    }
-                    Command::Jobs => {
-                        preview.clear();
-                        recovery.clear();
-                        (Request::Jobs, "正在读取本地任务…")
-                    }
-                    Command::Inspect { index } => {
-                        let Some(id) = jobs.get(index).cloned() else {
-                            return;
-                        };
-                        recovery.clear();
                         (Request::Inspect(id), "正在核对本地任务…")
+                    }
+                    Command::ReturnBatch => {
+                        history.clear();
+                        recovery.clear();
+                        send_json("clearJob", serde_json::Value::Null);
+                        return;
                     }
                     Command::ClearJob => {
                         recovery.clear();
@@ -293,11 +447,14 @@ pub(crate) fn run() -> Result<(), ()> {
                         };
                         (Request::Execute { id, action }, "正在核对回执与归档…")
                     }
-                    _ => return,
                 };
                 let cancellable = matches!(
                     request,
-                    Request::Preview(_) | Request::Submit(_) | Request::Execute { .. }
+                    Request::Pick(_)
+                        | Request::Submit { .. }
+                        | Request::Skip { .. }
+                        | Request::RetryBatch { .. }
+                        | Request::Execute { .. }
                 );
                 cancel.store(false, Ordering::Relaxed);
                 if sender.as_ref().is_some_and(|s| s.try_send(request).is_ok()) {
@@ -307,6 +464,9 @@ pub(crate) fn run() -> Result<(), ()> {
                         serde_json::json!({"message":phase,"cancellable":cancellable}),
                     );
                 } else {
+                    if let Some((_, permit)) = pairing.take() {
+                        permit.cancel();
+                    }
                     send_json(
                         "render",
                         serde_json::json!({"kind":"note","text":"任务服务已关闭。"}),
@@ -315,6 +475,22 @@ pub(crate) fn run() -> Result<(), ()> {
             }
             _ => {}
         }
+    });
+}
+
+fn launch_browser(url: String, generation: Option<u64>, report: &EventLoopProxy<UiEvent>) {
+    let report = report.clone();
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        let _ = report.send_event(UiEvent::BrowserOpened {
+            generation,
+            opened: open_browser(&url),
+        });
+    });
+    #[cfg(target_os = "windows")]
+    let _ = report.send_event(UiEvent::BrowserOpened {
+        generation,
+        opened: open_browser(&url),
     });
 }
 

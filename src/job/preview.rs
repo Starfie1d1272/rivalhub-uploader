@@ -252,7 +252,7 @@ impl JobStore {
             }) {
             Some(summary) => summary,
             None => {
-                let map = if dem {
+                let mut map = if dem {
                     self.prepare_dem_cancellable(
                         source,
                         program.ok_or(PreviewError::RequiredExporter)?,
@@ -269,6 +269,7 @@ impl JobStore {
                     return Err(PreviewError::Changed);
                 }
                 let summary = choose(&observed, &directory, plan(&observed, &directory, None));
+                map.preview_lease = super::cleanup::preview::mark(map.directory.path());
                 planned = Some(PlannedMap {
                     map,
                     demo: demo.clone(),
