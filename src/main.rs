@@ -1,6 +1,7 @@
 mod contract;
 
 use contract::{Problem, emit};
+use rivalhub_uploader::auth::{self, AuthError, PairingState, Site};
 use rivalhub_uploader::evidence::{
     DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, MaterializeError,
     PlanInputError, Selection, materialize_file, plan_file,
@@ -32,6 +33,10 @@ Usage: rivalhub-uploader <command>
                                            Export once and analyze offline.
   evidence <file.zip> --directory <catalog.json> --map-id ID --revision REV [--json]
                                             Materialize a new Evidence V1 request offline.
+
+  pair start|poll|revoke|forget-local --site <origin> [--json]
+                                           Manage the local credential and authorization intent.
+  targets --site <origin> [--json]          Read the authorized RivalHub directory.
 
 Every command except --help writes one JSON object to stdout.
 ";
@@ -163,6 +168,99 @@ fn evidence_command(path: &Path, directory: &Path, fixed: Selection<'_>) -> Exit
     }
 }
 
+fn auth_problem(command: &'static str, error: AuthError) -> ExitCode {
+    let next_action = match error {
+        AuthError::InvalidSite => "Use an HTTPS site origin or a loopback development server.",
+        AuthError::NoPairingIntent => "Run pair start for this site.",
+        AuthError::NoCredential | AuthError::Http { status: 401, .. } => {
+            "Authorize this origin with pair start and pair poll."
+        }
+        AuthError::CredentialUnsupported => "Use Windows Credential Manager or macOS Keychain.",
+        AuthError::NoPairingIdentity => {
+            "Reauthorize on a compatible site, or manage this device in RivalHub."
+        }
+        AuthError::CredentialUnavailable => "Check access to the system credential store.",
+        _ => "Recheck the selected site and try again if the error is temporary.",
+    };
+    let exit = if error.retryable() {
+        4
+    } else if matches!(error, AuthError::InvalidSite) {
+        2
+    } else {
+        3
+    };
+    emit(
+        json!({ "command": command, "status": "blocked", "code": error.code(),
+        "httpStatus": error.http_status(), "retryAfterSeconds": error.retry_after(),
+        "retryable": error.retryable(), "nextAction": next_action }),
+        exit,
+    )
+}
+
+fn auth_command(command: &'static str, action: &str, raw: &str) -> ExitCode {
+    let site = match Site::parse(raw) {
+        Ok(s) => s,
+        Err(error) => return auth_problem(command, error),
+    };
+    match action {
+        "start" => match auth::start(site) {
+            Ok(info) => emit(
+                json!({ "command": command, "status": "authorization_required",
+                "pairing": info, "nextAction": "Open the authorization link and then run pair poll." }),
+                3,
+            ),
+            Err(error) => auth_problem(command, error),
+        },
+        "poll" => match auth::poll(site) {
+            Ok(state) => {
+                let exit = if matches!(state, PairingState::Authorized { .. }) {
+                    0
+                } else {
+                    3
+                };
+                emit(
+                    json!({ "command": command, "status": "ok", "pairing": state }),
+                    exit,
+                )
+            }
+            Err(error) => auth_problem(command, error),
+        },
+        "revoke" => match auth::revoke(site) {
+            Ok(outcome) => {
+                let cleared = outcome.local_credential_removed;
+                emit(
+                    json!({
+                        "command": command,
+                        "status": if cleared { "ok" } else { "attention" },
+                        "revoked": outcome.revoked,
+                        "localCredentialRemoved": cleared,
+                        "nextAction": (!cleared).then_some("Run pair forget-local for this origin."),
+                    }),
+                    if cleared { 0 } else { 4 },
+                )
+            }
+            Err(error) => auth_problem(command, error),
+        },
+        "forget-local" => match auth::forget_locally(&site) {
+            Ok(()) => emit(
+                json!({ "command": command, "status": "ok", "forgotLocalCredential": true,
+                "serverRevocationPerformed": false }),
+                0,
+            ),
+            Err(error) => auth_problem(command, error),
+        },
+        "targets" => match auth::targets(site) {
+            Ok(mut value) => {
+                value["command"] = json!("targets");
+                value["status"] = json!("ok");
+                emit(value, 0)
+            }
+            Err(error) => auth_problem(command, error),
+        },
+        _ => emit(Problem::argument(command), 2),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Interpret command syntax as text; pass original OS-native paths through.
@@ -189,17 +287,31 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets"],
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
                 "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes(),
                     "dem": {"maxBytes": exporter::MAX_DEM_BYTES, "exporterVersion": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA} },
                 "exitCodes": { "0": "complete", "2": "bad_arguments_or_input",
-                    "3": "review_or_requested_full_but_partial", "4": "export_timeout", "6": "internal_or_output_error" },
+                    "3": "review_or_requested_full_but_partial", "4": "retryable_failure", "6": "internal_or_output_error" },
             }),
             0,
         ),
+        (Some("pair"), [action, flag, site]) if flag == "--site" => {
+            match (action.to_str(), site.to_str()) {
+                (Some(action @ ("start" | "poll" | "revoke" | "forget-local")), Some(raw)) => {
+                    auth_command("pair", action, raw)
+                }
+                _ => emit(Problem::argument("pair"), 2),
+            }
+        }
+        (Some("targets"), [flag, site]) if flag == "--site" => match site.to_str() {
+            Some(raw) => auth_command("targets", "targets", raw),
+            None => emit(Problem::argument("targets"), 2),
+        },
+        (Some("pair"), _) => emit(Problem::argument("pair"), 2),
+        (Some("targets"), _) => emit(Problem::argument("targets"), 2),
         (Some("exporter"), [path]) => match verify_exporter(Path::new(path)) {
             Ok(()) => emit(
                 json!({"command": "exporter", "status": "ok",

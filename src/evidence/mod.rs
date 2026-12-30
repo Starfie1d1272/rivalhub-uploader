@@ -95,7 +95,7 @@ pub struct Target {
     pub evidence_revision: String,
 }
 
-fn valid_guid(s: &str) -> bool {
+pub(crate) fn valid_guid(s: &str) -> bool {
     s.len() == 36
         && s.as_bytes().iter().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
