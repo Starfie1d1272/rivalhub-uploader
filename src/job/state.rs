@@ -18,7 +18,7 @@ use std::{
 };
 
 pub const STATE_SCHEMA: &str = "rivalhub-uploader-job-state/1";
-const MAX_STATE_BYTES: u64 = 32 * 1024;
+pub(super) const MAX_STATE_BYTES: u64 = 32 * 1024;
 const MAX_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,16 +516,23 @@ impl LockedJob {
         Ok(())
     }
 }
-fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
+pub(super) fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateError> {
     let path = directory.join("state.json");
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(JobState::new(job)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return parse_state(job, None),
         Err(_) => return Err(StateError::Storage),
         Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
         _ => {}
     }
     let bytes = read_private(&path, MAX_STATE_BYTES)?;
-    let state: JobState = serde_json::from_slice(&bytes).map_err(|_| StateError::Integrity)?;
+    parse_state(job, Some(&bytes))
+}
+
+pub(super) fn parse_state(job: &PreparedJob, bytes: Option<&[u8]>) -> Result<JobState, StateError> {
+    let Some(bytes) = bytes else {
+        return Ok(JobState::new(job));
+    };
+    let state: JobState = serde_json::from_slice(bytes).map_err(|_| StateError::Integrity)?;
     if !state.valid_for(job)
         || serde_json::to_vec(&state).map_err(|_| StateError::Integrity)? != bytes
     {
@@ -534,35 +541,37 @@ fn read_state(job: &PreparedJob, directory: &Path) -> Result<JobState, StateErro
     Ok(state)
 }
 
+pub(super) fn lock_file(path: &Path, create: bool) -> Result<File, StateError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
+        _ => {}
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| StateError::Storage)?;
+    lock.try_lock().map_err(|_| StateError::Busy)?;
+    Ok(lock)
+}
+
 impl JobStore {
     /// Offline status never creates a lock file or publishes a state.
     pub fn status(&self, id: &str) -> Result<(PreparedJob, JobState), StateError> {
-        let job = self.resume(id)?;
-        let dir = job.archive.parent().ok_or(StateError::Integrity)?;
-        let state = read_state(&job, dir)?;
-        Ok((job, state))
+        super::cleanup::status(self, id)
     }
     fn lock_for_state(&self, id: &str, binding: &JobBinding) -> Result<LockedJob, StateError> {
-        let job = self.resume_for_mutation(id, binding)?;
+        let job = self.read_job(id, Some(binding))?;
         let directory = job
             .archive
             .parent()
             .ok_or(StateError::Integrity)?
             .to_path_buf();
-        let path = directory.join("state.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_file() || is_link(&m) => return Err(StateError::Integrity),
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(StateError::Storage),
-            _ => {}
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|_| StateError::Storage)?;
-        lock.try_lock().map_err(|_| StateError::Busy)?;
+        let lock = lock_file(&directory.join("state.lock"), true)?;
+        let job = job.verify_recoverable_archive(true)?;
         let state = read_state(&job, &directory)?;
         Ok(LockedJob {
             job,

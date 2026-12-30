@@ -60,3 +60,31 @@ rivalhub-uploader archive retry JOB_ID --job-root JOBS --site http://127.0.0.1:3
 
 
 A definite client-update requirement or permission denial allows an explicit `resume` after recovery with the same active pairing and unchanged target. A definite archive endpoint 404 or permission denial allows `archive retry` only, using the existing Evidence receipt and exact ZIP. Each operation is bounded to three attempts; archive 413 is `ARCHIVE_TOO_LARGE`, not a retryable error.
+
+
+## 本地 ZIP 保留与清理
+
+```sh
+rivalhub-uploader cleanup JOB_ID --job-root JOBS --json
+rivalhub-uploader cleanup JOB_ID --job-root JOBS --apply --json
+```
+
+第一条只预览。第二条只处理指定作业目录内的 `map.zip`：本地记录必须显示
+当前 Evidence 已同步，且收到 `current/1` 回执，回执中的 import、ZIP 摘要和
+大小必须一致；状态文件最后一次写入满 7 天，且该站点和地图不存在未解除的
+提交占用。清理前会锁定作业和同一站点的目标图，并重新核对 ZIP 的实际摘要和大小。
+对同一个 JOBS 目录进行写操作时使用同一候选版本。网站仅显示
+「已有归档」不能证明它保存的是这份 ZIP。
+
+报告 `rivalhub-uploader-job-cleanup/1` 会给出归档大小、可清理时间（已满足
+确定性条件时）及本次移除的字节数。状态包括 `recovery_required`、`within_retention`、
+`eligible`、`cleanup_pending` 和 `pruned`。成功清理后，`status` 仍可用
+`localArchive: "pruned"` 看历史回执；`resume` 不会再尝试提交这份已收回的 ZIP。
+若进程在写入清理标记后中止，`status` 会显示 `cleanup_pending`，再次显式
+`--apply` 可完成。没有清理标记却丢失 ZIP 仍属于完整性错误。
+
+清理不访问网站，不修改作业清单、原始请求、回执或提交占用，也不触碰
+输入 DEM/ZIP、其他作业或系统临时目录。无法确认的作业不会因时间而清理。
+正常返回或取消时，未提交的专用临时目录随操作退出释放；进程被强制终止
+留下的 `.pending-*` 目录可能仍在被 exporter 写入，当前没有可靠的存活与所有权
+证据，清理命令不会扫描或移除这些目录。

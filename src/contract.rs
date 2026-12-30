@@ -130,6 +130,11 @@ impl Problem {
                 "Verify the actual site and active pairing identifier.",
                 2,
             ),
+            ArchivePruned => (
+                "JOB_ARCHIVE_RETENTION_ENDED",
+                "Use status for the retained receipts, or cleanup to finish removing the local copy.",
+                3,
+            ),
             InvalidId => (
                 "JOB_ID_INVALID",
                 "Choose a committed 64-character job ID.",
