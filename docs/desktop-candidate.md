@@ -30,6 +30,8 @@ ZIP inputs do not require it. Candidate example:
 On Windows use the .exe path and the corresponding Windows paths. This build
 does not install, update, sign, or migrate the old app. The old product ID,
 installer AppId, credential namespace and release channels remain unchanged.
+For isolated native packaging and legacy acceptance, see the
+[private packaging recipe](native-candidate-packaging.md).
 
 ## Graphical acceptance to run separately
 
