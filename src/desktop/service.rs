@@ -1,0 +1,426 @@
+use rivalhub_uploader::{
+    auth::{self, AuthError, PairingState, Site},
+    job::{
+        JobError, JobStore, LivePreparation, PreparationReview,
+        preview::{Preview, PreviewError},
+        state::{Action, ArchiveProgress, CurrentEvidence, EvidenceProgress, JobState, StateError},
+    },
+};
+use serde::Serialize;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
+    time::Duration,
+};
+
+pub(crate) enum Request {
+    PairStatus,
+    PairStart,
+    PairPoll,
+    Preview(PathBuf),
+    Submit(usize),
+    Jobs,
+    Inspect(String),
+    Execute { id: String, action: Action },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum View {
+    Pair {
+        status: &'static str,
+        can_open: bool,
+    },
+    Preview {
+        map: String,
+        score: [u32; 2],
+        rows: Vec<Row>,
+        selected: Option<usize>,
+        truncated: bool,
+    },
+    Jobs {
+        rows: Vec<(String, String)>,
+    },
+    Job {
+        id: String,
+        evidence: &'static str,
+        archive: &'static str,
+        next: &'static str,
+        interrupted: bool,
+    },
+    Note {
+        text: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+pub(crate) struct Row {
+    label: String,
+    enabled: bool,
+}
+
+pub(crate) struct Reply {
+    pub view: View,
+    pub authorize_url: Option<String>,
+    pub done: bool,
+}
+
+impl Reply {
+    fn done(view: View) -> Self {
+        Self {
+            view,
+            authorize_url: None,
+            done: true,
+        }
+    }
+    fn note(text: &'static str) -> Self {
+        Self::done(View::Note { text })
+    }
+}
+
+impl Reply {
+    fn authorization(status: &'static str, url: Option<String>) -> Self {
+        Self {
+            view: View::Pair {
+                status,
+                can_open: url.is_some(),
+            },
+            authorize_url: url,
+            done: true,
+        }
+    }
+}
+
+pub(crate) struct Service {
+    pub site: Site,
+    pub root: PathBuf,
+    pub exporter: Option<PathBuf>,
+}
+
+impl Service {
+    pub fn run(
+        self,
+        queue: Receiver<Request>,
+        cancel: Arc<AtomicBool>,
+        mut publish: impl FnMut(Reply),
+    ) {
+        let mut preview: Option<Preview> = None;
+        let mut approval: Option<String> = None;
+        loop {
+            if preview.as_ref().is_some_and(Preview::expired) {
+                preview = None;
+                publish(Reply {
+                    view: View::Note {
+                        text: "预览已过期，请重新选择文件。",
+                    },
+                    authorize_url: None,
+                    done: false,
+                });
+            }
+            let req = match queue.recv_timeout(Duration::from_secs(1)) {
+                Ok(req) => req,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let reply = match req {
+                Request::PairStatus => match auth::binding(&self.site) {
+                    Ok(_) => Reply::authorization("设备已配对", None),
+                    Err(AuthError::NoCredential | AuthError::NoPairingIdentity) => {
+                        Reply::authorization("请配对设备", approval.clone())
+                    }
+                    Err(error) => auth_error(error),
+                },
+                Request::PairStart => {
+                    preview = None;
+                    match auth::start(self.site.clone()) {
+                        Ok(start) => {
+                            approval = Some(start.authorize_url().to_owned());
+                            Reply::authorization("在网页确认设备授权", approval.clone())
+                        }
+                        Err(error) => auth_error(error),
+                    }
+                }
+                Request::PairPoll => match auth::poll(self.site.clone()) {
+                    Ok(PairingState::Authorized { .. }) => {
+                        approval = None;
+                        Reply::authorization("设备已配对", None)
+                    }
+                    Ok(PairingState::Pending { .. }) => {
+                        Reply::authorization("等待网页授权", approval.clone())
+                    }
+                    Ok(PairingState::Expired) => {
+                        approval = None;
+                        Reply::authorization("配对已过期，请重新配对", None)
+                    }
+                    Err(error) => auth_error(error),
+                },
+                Request::Preview(path) => {
+                    preview = None;
+                    match self.store().and_then(|store| {
+                        store
+                            .preview(&path, self.exporter.as_deref(), self.site.clone(), &cancel)
+                            .map_err(Into::into)
+                    }) {
+                        Ok(result) => {
+                            const DISPLAY_LIMIT: usize = 64;
+                            let summary = result.summary();
+                            let view = View::Preview {
+                                map: safe_text(&summary.map),
+                                score: summary.score,
+                                rows: summary
+                                    .choices
+                                    .iter()
+                                    .take(DISPLAY_LIMIT)
+                                    .map(|row| {
+                                        let event = safe_text(&row.event);
+                                        let date = row
+                                            .completed_at
+                                            .as_deref()
+                                            .map(safe_text)
+                                            .unwrap_or_default();
+                                        let teams =
+                                            if row.team_a.is_empty() || row.team_b.is_empty() {
+                                                row.map_id.clone()
+                                            } else {
+                                                format!(
+                                                    "{} vs {}",
+                                                    safe_text(&row.team_a),
+                                                    safe_text(&row.team_b)
+                                                )
+                                            };
+                                        let score = row
+                                            .score
+                                            .map_or(String::new(), |[a, b]| format!("  {a}:{b}"));
+                                        Row {
+                                            label: format!(
+                                                "{} · 图 {} {}{}  {} {}",
+                                                teams,
+                                                row.order,
+                                                safe_text(&row.map),
+                                                score,
+                                                event,
+                                                date
+                                            ),
+                                            enabled: row.available,
+                                        }
+                                    })
+                                    .collect(),
+                                selected: summary.choices.iter().take(DISPLAY_LIMIT).position(
+                                    |row| {
+                                        row.available
+                                            && Some(&row.map_id) == summary.selected.as_ref()
+                                    },
+                                ),
+                                truncated: summary.choices.len() > DISPLAY_LIMIT,
+                            };
+                            preview = Some(result);
+                            Reply::done(view)
+                        }
+                        Err(error) => error.reply(),
+                    }
+                }
+                Request::Submit(index) => 'submit: {
+                    let Some(draft) = preview.take() else {
+                        break 'submit Reply::note("请重新选择文件并核对比赛。");
+                    };
+                    let Some(row) = draft.summary().choices.get(index).filter(|r| r.available)
+                    else {
+                        break 'submit Reply::note("请先选择可提交的比赛地图。");
+                    };
+                    let map_id = row.map_id.clone();
+                    let store = match self.store() {
+                        Ok(store) => store,
+                        Err(error) => break 'submit error.reply(),
+                    };
+                    match draft.prepare(&store, self.site.clone(), &map_id, &cancel) {
+                        Ok(LivePreparation::Prepared(job)) => {
+                            let action = if job.manifest().existing_import.is_some() {
+                                Action::SubmitPreparedArchive
+                            } else {
+                                Action::Submit
+                            };
+                            self.execute(&store, job.id(), action, &cancel)
+                        }
+                        Ok(LivePreparation::Existing { synced, .. }) => Reply::note(if synced {
+                            "统计已同步，完整数据包已归档。"
+                        } else {
+                            "网站已收到，统计待审核。完整数据包已归档。"
+                        }),
+                        Ok(LivePreparation::Review(reason)) => Reply::note(match reason {
+                            PreparationReview::CurrentTargetChanged => {
+                                "比赛地图或版本已变化，请重新选择文件核对。"
+                            }
+                            PreparationReview::CurrentImportUnknown => "网站导入状态需要人工核对。",
+                            PreparationReview::ArchiveStatusUnknown => {
+                                "网站未返回归档状态，请先在网站核对。"
+                            }
+                            PreparationReview::ArchivePreconditionUnsupported => {
+                                "该站点暂未支持安全补传。"
+                            }
+                        }),
+                        Err(error) => Error::from(error).reply(),
+                    }
+                }
+                Request::Jobs => {
+                    preview = None;
+                    match self.store().and_then(|store| {
+                        store
+                            .recent_for_site(&self.site)
+                            .map_err(StateError::Job)
+                            .map_err(Into::into)
+                    }) {
+                        Ok(rows) => Reply::done(View::Jobs { rows }),
+                        Err(error) => error.reply(),
+                    }
+                }
+                Request::Inspect(id) => self.inspect(&id),
+                Request::Execute { id, action } => match self.store() {
+                    Ok(store) => self.execute(&store, &id, action, &cancel),
+                    Err(error) => error.reply(),
+                },
+            };
+            publish(reply);
+        }
+    }
+
+    fn store(&self) -> Result<JobStore, Error> {
+        JobStore::open(&self.root)
+            .map_err(StateError::Job)
+            .map_err(Into::into)
+    }
+
+    fn inspect(&self, id: &str) -> Reply {
+        match self
+            .store()
+            .and_then(|store| store.status_for_site(id, &self.site).map_err(Into::into))
+        {
+            Ok(state) => job_view(&state),
+            Err(error) => error.reply(),
+        }
+    }
+
+    fn execute(&self, store: &JobStore, id: &str, action: Action, cancel: &AtomicBool) -> Reply {
+        match store.execute_isolated_cancellable(id, self.site.clone(), action, cancel) {
+            Ok((_, state)) => job_view(&state),
+            Err(err) => {
+                // Preserve receipt/status after a failed post-submit read; do not retry here.
+                if let Ok(state) = store.status_for_site(id, &self.site) {
+                    let mut reply = job_view(&state);
+                    if let View::Job { ref mut next, .. } = reply.view {
+                        *next = match err {
+                            StateError::Busy => "wait",
+                            StateError::Auth(_) | StateError::Job(JobError::InvalidBinding) => {
+                                "pair"
+                            }
+                            StateError::Integrity | StateError::Storage => "review",
+                            _ => *next,
+                        };
+                    }
+                    reply
+                } else {
+                    Error::from(err).reply()
+                }
+            }
+        }
+    }
+}
+
+fn job_view(state: &JobState) -> Reply {
+    let evidence = match &state.evidence {
+        EvidenceProgress::Prepared => "待提交",
+        EvidenceProgress::AwaitingReceipt { .. } => "等待网站回执",
+        EvidenceProgress::Received { current, .. } | EvidenceProgress::Observed { current, .. } => {
+            match current {
+                CurrentEvidence::Synced => "已同步",
+                CurrentEvidence::NeedsAttention => "已收到，统计待审核",
+                CurrentEvidence::Unconfirmed => "已收到，等待网站确认",
+                CurrentEvidence::Changed => "目标已变化，待核对",
+            }
+        }
+        EvidenceProgress::Review { .. } => "待审核",
+        EvidenceProgress::Rejected { .. } => "网站拒绝，待核对",
+    };
+    let archive = match &state.archive {
+        ArchiveProgress::NotStarted => "待归档",
+        ArchiveProgress::AwaitingReceipt { .. } => "等待归档回执",
+        ArchiveProgress::Verified { .. } | ArchiveProgress::PresentOnSite => "已归档",
+        ArchiveProgress::PresentUnknown => "归档待核对",
+        ArchiveProgress::Blocked { .. } => "归档待处理",
+    };
+    Reply::done(View::Job {
+        id: state.job_id.clone(),
+        evidence,
+        archive,
+        next: state.next_action(),
+        interrupted: state.interrupted,
+    })
+}
+
+struct Error(PreviewError);
+impl From<PreviewError> for Error {
+    fn from(error: PreviewError) -> Self {
+        Self(error)
+    }
+}
+impl From<StateError> for Error {
+    fn from(error: StateError) -> Self {
+        Self(error.into())
+    }
+}
+impl Error {
+    fn reply(self) -> Reply {
+        Reply::note(match self.0 {
+            PreviewError::Expired => "预览已过期，请重新选择文件。",
+            PreviewError::InvalidChoice => "请选择一项可提交的比赛地图。",
+            PreviewError::Changed => "文件或配对发生变化，请重新选择文件。",
+            PreviewError::RequiredExporter => "读取 DEM 需要官方 CS2DF 6.2.0。",
+            PreviewError::UnsupportedFile => "请选择单图 DEM 或 ZIP。",
+            PreviewError::State(StateError::Auth(error)) => return auth_error(error),
+            PreviewError::State(StateError::EarlierEvidence(_) | StateError::StaleEvidence(_)) => {
+                "已有一项未决任务，请在本地任务中核对。"
+            }
+            PreviewError::State(StateError::Busy) => "任务正在另一个入口执行，请稍后查看。",
+            PreviewError::State(
+                StateError::Interrupted
+                | StateError::Job(JobError::Export(
+                    rivalhub_uploader::exporter::ExportError::Cancelled,
+                )),
+            ) => "已取消。",
+            PreviewError::State(StateError::Job(JobError::Export(
+                rivalhub_uploader::exporter::ExportError::UntrustedExporter,
+            ))) => "请用官方 CS2DF 6.2.0 可执行文件。",
+            PreviewError::State(StateError::Job(
+                JobError::Input(_) | JobError::UntrustedAnalysis | JobError::Export(_),
+            )) => "该地图暂无法读取，请核对文件或重新导出。",
+            _ => "本地任务需要核对。可在本地任务中查看状态。",
+        })
+    }
+}
+fn auth_error(error: AuthError) -> Reply {
+    Reply::note(match error {
+        AuthError::NoPairingIntent => "请先开始配对。",
+        AuthError::NoCredential
+        | AuthError::NoPairingIdentity
+        | AuthError::Http { status: 401, .. } => "请先配对设备。",
+        AuthError::CredentialUnavailable | AuthError::CredentialBusy => {
+            "系统凭据库暂不可用，请稍后重试。"
+        }
+        AuthError::Timeout | AuthError::Transport => "暂时连不上站点，请检查后重试。",
+        AuthError::Http { status: 403, .. } => "此设备暂无赛事访问权限。",
+        AuthError::Http { status: 429, .. } => "请求较多，请稍后重试。",
+        _ => "站点未能完成请求，请核对连接。",
+    })
+}
+fn safe_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(80)
+        .collect()
+}

@@ -2,7 +2,7 @@
 use super::state::{StateError, read_state};
 use super::{
     ExistingImport, JOB_SCHEMA, JobBinding, JobError, JobManifest, JobStore, PreparedJob,
-    read_file_bounded, read_private, valid_digest, write_new,
+    PreparedMap, read_file_bounded, read_private, valid_digest, write_new,
 };
 use crate::{
     Severity,
@@ -14,6 +14,12 @@ use crate::{
 use cs2_demo_analysis::reader::{Inspection, inspect_zip};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, path::Path, sync::atomic::AtomicBool};
+
+pub(super) struct PlannedMap {
+    pub map: PreparedMap,
+    pub demo: String,
+    pub name: String,
+}
 
 pub enum LivePreparation {
     Prepared(Box<PreparedJob>),
@@ -89,6 +95,30 @@ impl JobStore {
         selection: Selection<'_>,
         cancelled: &AtomicBool,
     ) -> Result<LivePreparation, StateError> {
+        self.prepare_source(source, program, client, selection, cancelled, None)
+    }
+
+    pub(super) fn prepare_existing_preview(
+        &self,
+        source: &Path,
+        program: Option<&Path>,
+        client: &AuthorizedTransport,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+        demo: &str,
+    ) -> Result<LivePreparation, StateError> {
+        self.prepare_source(source, program, client, selection, cancelled, Some(demo))
+    }
+
+    fn prepare_source(
+        &self,
+        source: &Path,
+        program: Option<&Path>,
+        client: &AuthorizedTransport,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+        expected_existing: Option<&str>,
+    ) -> Result<LivePreparation, StateError> {
         let checkpoint =
             || exporter::check_cancelled(cancelled).map_err(|_| StateError::Interrupted);
         checkpoint()?;
@@ -112,6 +142,61 @@ impl JobStore {
                 None,
             )
         };
+        checkpoint()?;
+        if expected_existing.is_some_and(|expected| expected != demo) {
+            return Ok(LivePreparation::Review(
+                PreparationReview::CurrentImportUnknown,
+            ));
+        }
+        self.prepare_selected(
+            source,
+            program,
+            client,
+            selection,
+            cancelled,
+            (demo, zip_map, zip_bytes),
+            None,
+            expected_existing.is_some(),
+        )
+    }
+
+    pub(super) fn prepare_planned(
+        &self,
+        source: &Path,
+        program: Option<&Path>,
+        client: &AuthorizedTransport,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+        planned: PlannedMap,
+    ) -> Result<LivePreparation, StateError> {
+        let PlannedMap { map, demo, name } = planned;
+        let bytes = read_private(&map.directory.path().join("map.zip"), max_zip_bytes())?;
+        self.prepare_selected(
+            source,
+            program,
+            client,
+            selection,
+            cancelled,
+            (demo, Some(name), Some(bytes)),
+            Some(map),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_selected(
+        &self,
+        source: &Path,
+        program: Option<&Path>,
+        client: &AuthorizedTransport,
+        selection: Selection<'_>,
+        cancelled: &AtomicBool,
+        (demo, zip_map, zip_bytes): (String, Option<String>, Option<Vec<u8>>),
+        prepared: Option<PreparedMap>,
+        existing_only: bool,
+    ) -> Result<LivePreparation, StateError> {
+        let checkpoint =
+            || exporter::check_cancelled(cancelled).map_err(|_| StateError::Interrupted);
         checkpoint()?;
         let value = client.targets()?;
         checkpoint()?;
@@ -162,8 +247,10 @@ impl JobStore {
             return Err(error);
         }
         let job = match (import_id, demo_sha256, demo_status) {
-            (None, None, "finished_pending_demo") => {
-                let map = if let Some(program) = program {
+            (None, None, "finished_pending_demo") if !existing_only => {
+                let map = if let Some(map) = prepared {
+                    map
+                } else if let Some(program) = program {
                     self.prepare_dem_cancellable(source, program, cancelled)?
                 } else {
                     self.prepare_zip_bytes(zip_bytes.ok_or(StateError::Integrity)?)?

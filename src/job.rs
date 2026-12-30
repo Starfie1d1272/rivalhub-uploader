@@ -2,7 +2,9 @@
 mod claim;
 pub mod cleanup;
 mod existing;
+pub mod preview;
 pub use existing::{LivePreparation, PreparationReview};
+mod desktop_index;
 pub mod state;
 use crate::{
     AnalysisResult, AnalysisSession, Request,

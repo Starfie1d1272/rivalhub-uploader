@@ -7,11 +7,18 @@ permissions:
   contents: read
 jobs:
   cli:
+    name: ${{ matrix.kind == 'desktop' && format('desktop ({0})', matrix.os) || format('cli ({0})', matrix.os) }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, macos-15, ubuntu-24.04]
+        kind: [cli]
+        include:
+          - os: windows-2025
+            kind: desktop
+          - os: macos-15
+            kind: desktop
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
     steps:
@@ -50,6 +57,7 @@ jobs:
             echo 'GIT_CONFIG_VALUE_0=https://github.com/Starfie1d1272/cs2-demo-analysis'
           } >> "$GITHUB_ENV"
       - name: Download public match fixture
+        if: matrix.kind == 'cli'
         shell: bash
         run: |
           curl --fail --location --max-time 30 \
@@ -57,6 +65,7 @@ jobs:
             --output public-fixture.zip
           test "$(openssl dgst -sha256 public-fixture.zip | awk '{print $NF}')" = 'f08227f253fab13466e6f91c83cda5f7578d7313c7936519d6111b6767ae49be'
       - name: Verify the native command entry points
+        if: matrix.kind == 'cli'
         env:
           UPLOADER_PUBLIC_FIXTURE: public-fixture.zip
         run: |
@@ -66,8 +75,10 @@ jobs:
           cargo test --lib --locked committed_job_reopens_and_detects_mutation -- --ignored
           cargo test --lib --locked durable_state_reopens_pending_and_validates_receipt_lineage -- --ignored
           cargo test --lib --locked live_prepare_existing_import -- --ignored
+          cargo test --lib --locked desktop_preview -- --ignored
           cargo test --lib --locked cancelled_mutations_reopen_receipts -- --ignored
       - name: Verify the official native exporter
+        if: matrix.kind == 'cli'
         shell: bash
         run: |
           set -euo pipefail
@@ -89,3 +100,7 @@ jobs:
           "./target/debug/rivalhub-uploader$ext" exporter "$binary" --json
           test "$("$binary" --version | tr -d '\r')" = 'cs2df 6.2.0'
           "$binary" export --help | grep -F -- '--research'
+
+      - name: Build the desktop candidate without opening a window
+        if: matrix.kind == 'desktop'
+        run: cargo build --locked --features desktop --bin rivalhub-uploader-desktop
