@@ -6,8 +6,10 @@ use rivalhub_uploader::evidence::{
     plan_file,
 };
 use rivalhub_uploader::{
-    ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, Request, SEMANTIC_PROFILE, Severity,
-    analyze, inspect, max_zip_bytes,
+    ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, AnalysisSession, Request, SEMANTIC_PROFILE,
+    Severity, analyze,
+    exporter::{self, analyze_dem, verify_exporter},
+    inspect, max_zip_bytes,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -25,8 +27,11 @@ Usage: rivalhub-uploader <command>
   plan <file.zip> --directory <catalog.json> [--map-id ID --revision REV] [--json]
                                             Plan offline against a saved directory.
 
+  exporter <cs2df> [--json]               Verify an official CS2DF 6.2.0 binary.
+  analyze <file.dem> --exporter <cs2df> [--json]
+                                           Export once and analyze offline.
+
 Every command except --help writes one JSON object to stdout.
-Pass raw DEMs through the official CS2DF exporter before analyzing.
 ";
 
 #[derive(Serialize)]
@@ -57,25 +62,27 @@ fn inspect_command(path: &Path) -> ExitCode {
     }
 }
 
+fn emit_analysis(session: AnalysisSession, request: Request) -> ExitCode {
+    let report = session.result();
+    let (status, exit) = match report {
+        AnalysisResult::Ok { .. } => ("ok", 0),
+        AnalysisResult::Partial { .. } if request == Request::Combat => ("partial", 0),
+        AnalysisResult::Partial { .. } => ("partial", 3),
+        AnalysisResult::Blocked { .. } => ("blocked", 2),
+    };
+    emit(
+        Report {
+            command: "analyze",
+            status,
+            report,
+        },
+        exit,
+    )
+}
+
 fn analyze_command(path: &Path, request: Request) -> ExitCode {
     match analyze(path, request) {
-        Ok(session) => {
-            let report = session.result();
-            let (status, exit) = match report {
-                AnalysisResult::Ok { .. } => ("ok", 0),
-                AnalysisResult::Partial { .. } if request == Request::Combat => ("partial", 0),
-                AnalysisResult::Partial { .. } => ("partial", 3),
-                AnalysisResult::Blocked { .. } => ("blocked", 2),
-            };
-            emit(
-                Report {
-                    command: "analyze",
-                    status,
-                    report,
-                },
-                exit,
-            )
-        }
+        Ok(session) => emit_analysis(session, request),
         Err(error) => emit(Problem::input("analyze", error), 2),
     }
 }
@@ -144,16 +151,38 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter"],
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
-                "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes() },
+                "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes(),
+                    "dem": {"maxBytes": exporter::MAX_DEM_BYTES, "exporterVersion": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA} },
                 "exitCodes": { "0": "complete", "2": "bad_arguments_or_input",
-                    "3": "review_or_requested_full_but_partial", "6": "output_error" },
+                    "3": "review_or_requested_full_but_partial", "4": "export_timeout", "6": "internal_or_output_error" },
             }),
             0,
         ),
+        (Some("exporter"), [path]) => match verify_exporter(Path::new(path)) {
+            Ok(()) => emit(
+                json!({"command": "exporter", "status": "ok",
+                "version": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA,
+                "sha256": exporter::expected_exporter_sha256().ok()}),
+                0,
+            ),
+            Err(error) => {
+                let (problem, exit) = Problem::export("exporter", error);
+                emit(problem, exit)
+            }
+        },
+        (Some("analyze"), [path, flag, binary]) if flag == "--exporter" => {
+            match analyze_dem(Path::new(path), Path::new(binary), Request::Full) {
+                Ok(session) => emit_analysis(session, Request::Full),
+                Err(error) => {
+                    let (problem, exit) = Problem::export("analyze", error);
+                    emit(problem, exit)
+                }
+            }
+        }
         (Some("inspect"), [path]) => inspect_command(Path::new(path)),
         (Some("analyze"), [path]) => analyze_command(Path::new(path), Request::Full),
         (Some("analyze"), [path, flag, mode]) if flag == "--request" => match mode.to_str() {
@@ -183,13 +212,17 @@ fn main() -> ExitCode {
                 _ => emit(Problem::argument("plan"), 2),
             }
         }
-        (Some(command @ ("analyze" | "inspect" | "plan" | "schema" | "version")), _) => {
+        (
+            Some(command @ ("analyze" | "inspect" | "plan" | "schema" | "version" | "exporter")),
+            _,
+        ) => {
             // Only a fixed command name is emitted, never supplied paths or arguments.
             let known = match command {
                 "analyze" => "analyze",
                 "inspect" => "inspect",
                 "schema" => "schema",
                 "plan" => "plan",
+                "exporter" => "exporter",
                 _ => "version",
             };
             emit(Problem::argument(known), 2)

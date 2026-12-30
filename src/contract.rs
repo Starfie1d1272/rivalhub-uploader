@@ -71,4 +71,49 @@ impl Problem {
             next_action,
         }
     }
+    pub fn export(
+        command: &'static str,
+        error: rivalhub_uploader::exporter::ExportError,
+    ) -> (Self, u8) {
+        use rivalhub_uploader::exporter::ExportError::*;
+        let (code, next_action, exit) = match error {
+            UnsupportedPlatform => (
+                "EXPORTER_PLATFORM_UNSUPPORTED",
+                "Use a supported official CS2DF release.",
+                2,
+            ),
+            UntrustedExporter => (
+                "EXPORTER_UNTRUSTED",
+                "Select the official CS2DF 6.2.0 executable.",
+                2,
+            ),
+            InputUnavailable => ("INPUT_UNAVAILABLE", "Choose a readable DEM.", 2),
+            InputTooLarge => ("INPUT_TOO_LARGE", "See schema for local DEM limits.", 2),
+            TemporaryUnavailable => (
+                "EXPORT_TEMP_UNAVAILABLE",
+                "Check local temporary storage.",
+                6,
+            ),
+            LaunchFailed => (
+                "EXPORT_LAUNCH_FAILED",
+                "Check local execution permissions.",
+                6,
+            ),
+            TimedOut => ("EXPORT_TIMEOUT", "Retry the export locally.", 4),
+            ExportFailed => ("EXPORT_FAILED", "Check the original Demo.", 2),
+            OutputInvalid => ("EXPORT_OUTPUT_INVALID", "Check the original Demo.", 2),
+            SourceChanged => ("DEMO_IDENTITY_MISMATCH", "Recheck the original Demo.", 2),
+        };
+        (
+            Self {
+                command,
+                status: "blocked",
+                stage: "export",
+                code,
+                retryable: exit == 4,
+                next_action,
+            },
+            exit,
+        )
+    }
 }
