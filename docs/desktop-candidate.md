@@ -93,3 +93,26 @@ were unchanged. This is native mechanics validation against a synthetic
 service, not new GUI design acceptance or a production/legacy upgrade.
 The old prototype's visual presentation is not approved as the final UI;
 retain the prior Uploader frontend's visual experience in the separate port.
+
+## Legacy frontend
+
+The desktop page deliberately restores the visual structure of the shipped
+uploader-v1.0.1, release commit 1b8bcdd9791608b3be7cdfb53c807c058a5a8921
+in cs2-demo-analysis-kit: header, step indicator, connection card, task table,
+candidate dialog and original stylesheet. The embedded inline icons are the
+exact Lucide 1.96.0 assets from its lockfile; their license is included in
+the HTML. No React, Vite, Node, or Python runtime is required by the Rust app.
+
+The isolated candidate retains a fixed loopback site, so the address field
+is read-only. Production site switching, log-export and automatic-update
+controls are not rendered as nonfunctional buttons. Pairing, file selection,
+native serial processing, per-row retries, and durable recovery communicate
+through the typed IPC; displayed data does not include source paths or tokens.
+
+Visual acceptance compared the actual legacy JSX rendered with React 19.3.1
+and Lucide 1.96.0 against the restored page at 1080x800 using identical
+synthetic disconnected, paired, two-row queue and ambiguous modal states.
+The original CSS and visual hierarchy are unchanged; the candidate adds a
+truthful Cancel operation and durable task details. Conflicting candidates
+have no automatic selection. This comparison is not a substitute for the
+installed WebView and native-dialog acceptance steps above.

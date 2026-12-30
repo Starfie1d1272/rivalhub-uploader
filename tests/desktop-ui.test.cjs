@@ -4,26 +4,23 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-// Exercise the shipped renderer and IPC click handlers without a WebView.
-test("recovery and preview submission use the exact displayed opportunity", () => {
+// Exercise the shipped renderer and generation-bound handlers without opening a WebView.
+test("legacy layout projects native queue and dispatches only its displayed opportunities", () => {
   class Control {
-    constructor() {
-      this.options = [];
-      this.selectedIndex = 0;
+    constructor(tag = "div") {
+      this.tag = tag;
+      this.children = [];
+      this.dataset = {};
       this.events = {};
+      this.classList = {toggle() {}};
     }
-    get value() { return this.options[this.selectedIndex]?.value ?? ""; }
-    get selectedOptions() { return [this.options[this.selectedIndex]]; }
     addEventListener(name, fn) { this.events[name] = fn; }
-    replaceChildren(...items) { this.options = []; items.forEach(item => this.append(item)); }
-    append(item) {
-      this.options.push(item);
-      item.remove = () => { this.options = this.options.filter(option => option !== item); };
+    replaceChildren(...items) { this.children = items; }
+    append(...items) { this.children.push(...items); }
+    querySelectorAll(tag) {
+      return this.children.flatMap(child =>
+        [ ...(child.tag === tag ? [child] : []), ...child.querySelectorAll(tag) ]);
     }
-    querySelector() { return this.options.find(item => item.dataset.activeOnly); }
-  }
-  class Option {
-    constructor(label, value) { Object.assign(this, {label, value, dataset:{}}); }
   }
   const controls = new Map();
   const el = id => {
@@ -36,41 +33,63 @@ test("recovery and preview submission use the exact displayed opportunity", () =
     ipc: {postMessage: data => messages.push(JSON.parse(data))},
   };
   const source = fs.readFileSync(path.join(__dirname, "../src/desktop/ui.js"), "utf8");
-  vm.runInNewContext(source, {window, Option, document: {getElementById: el, querySelectorAll: () => []}});
-  const a = "a".repeat(64);
-  const b = "b".repeat(64);
-  const row = (id, generation) => ({kind:"job", id, generation, next:"archive_retry", evidence:"synced", archive:"pending"});
-  window.ui.render({kind:"jobs", rows:[[a,"first"]]});
-  window.ui.render(row(a, 1));
-  assert.equal(el("job-list").selectedIndex, 1);
-  window.ui.render(row(b, 2));
-  assert.equal(el("active-job").title, b);
-  assert.equal(el("job-list").selectedOptions[0].label, "任务 bbbbbbbbbbbb");
-  el("recover").events.click();
-  assert.deepEqual(messages.at(-1), {action:"recover", id:b, generation:2});
-  window.ui.render(row(b, 3));
-  el("job-list").selectedIndex = 0;
-  el("job-list").events.change();
-  assert.equal(el("recover").hidden, true);
-  assert.deepEqual(messages.at(-1), {action:"clear_job"});
-  const count = messages.length;
-  el("recover").events.click();
-  assert.equal(messages.length, count);
+  vm.runInNewContext(source, {window, document: {
+    getElementById: el,
+    createElement: tag => new Control(tag),
+    querySelectorAll: () => [],
+  }});
+  window.ui.render({kind:"pair", connected:true, status:"设备已配对", can_open:false});
+  assert.equal(el("connection-status").textContent, "已连接 RivalHub");
+
+  const one = {id:"row-1",name:"第一场.dem",phase:"selecting",message:"等待选择",retryable:false};
+  const two = {id:"row-2",name:"第二场.zip",phase:"waiting",message:"等待处理",retryable:false};
+  const pending = {kind:"batch", generation:1, rows:[one,two], active:one.id, busy:false};
+  window.ui.render(pending);
+  assert.equal(el("task-rows").children.length, 2);
+  assert.equal(el("pick").disabled, true);
 
   const preview = (map, generation) => ({
-    kind:"preview", map, generation, score:[13,10], selected:0,
+    kind:"preview", file:one.name, map, generation, score:[13,10], selected:null,
     rows:[{label:map, enabled:true}], truncated:false, conflicting_imports:false,
   });
   window.ui.render(preview("Ancient", 4));
+  const stale = el("candidates").children[0];
+  const staleSkip = el("skip-action").children[0];
   window.ui.render(preview("Nuke", 5));
-  assert.equal(el("map-title").textContent, "Nuke · 13:10");
-  el("submit").events.click();
+  const seen = messages.length;
+  stale.events.click();
+  staleSkip.events.click();
+  assert.equal(messages.length, seen);
+  el("candidates").children[0].events.click();
   assert.deepEqual(messages.at(-1), {action:"submit", index:0, generation:5});
-  const used = messages.length;
-  el("submit").events.click();
-  assert.equal(messages.length, used);
   window.ui.render(preview("Mirage", 6));
-  window.ui.render({kind:"previewExpired"});
-  el("submit").events.click();
-  assert.equal(messages.length, used);
+  el("skip-action").children[0].events.click();
+  assert.deepEqual(messages.at(-1), {action:"skip", generation:6});
+
+  const a = "a".repeat(64), b = "b".repeat(64);
+  const finished = {kind:"batch", generation:2, active:null, busy:false, rows:[
+    {...one, phase:"done",job_id:a},
+    {...two, phase:"failed",retryable:true},
+  ]};
+  window.ui.render(finished);
+  assert.equal(el("pick").disabled, false);
+  const [inspect,retry] = el("task-rows").querySelectorAll("button");
+  inspect.events.click();
+  assert.deepEqual(messages.at(-1), {action:"inspect_batch",id:one.id,generation:2});
+  retry.events.click();
+  assert.deepEqual(messages.at(-1), {action:"retry_batch",id:two.id,generation:2});
+  window.ui.render({...finished,generation:3});
+  const replaced = messages.length;
+  retry.events.click();
+  assert.equal(messages.length,replaced);
+
+  const job = (id,generation) => ({kind:"job",id,generation,next:"archive_retry",evidence:"已同步",archive:"待归档"});
+  window.ui.render(job(a,9));
+  const staleRecovery = el("recover-action").children[0];
+  window.ui.render(job(b,10));
+  assert.equal(el("active-job").textContent,"任务编号 "+b);
+  staleRecovery.events.click();
+  assert.equal(messages.length,replaced);
+  el("recover-action").children[0].events.click();
+  assert.deepEqual(messages.at(-1), {action:"recover",id:b,generation:10});
 });
