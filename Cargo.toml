@@ -4,9 +4,18 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
 publish = false
+default-run = "rivalhub-uploader"
 
 [workspace]
 resolver = "3"
+
+[features]
+desktop = ["dep:rfd", "dep:tao", "dep:wry", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
+
+[[bin]]
+name = "rivalhub-uploader-desktop"
+path = "src/desktop/main.rs"
+required-features = ["desktop"]
 
 [dependencies]
 cs2-demo-analysis = { git = "https://github.com/Starfie1d1272/cs2-demo-analysis", rev = "245fd7d19102507cedf88183ea1994e9fca2e426", features = ["reader"] }
@@ -33,6 +42,9 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 ureq = { version = "3.3", default-features = false, features = ["native-tls-no-default"] }
+rfd = { version = "0.16.0", default-features = false, optional = true }
+tao = { version = "0.38.0", default-features = false, features = ["rwh_06"], optional = true }
+wry = { version = "0.58.2", default-features = false, optional = true }
 
 [dev-dependencies]
 zip = { version = "9.10.1", default-features = false }

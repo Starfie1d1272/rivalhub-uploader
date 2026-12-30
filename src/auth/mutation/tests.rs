@@ -1093,3 +1093,178 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
     );
     worker.join().unwrap();
 }
+
+#[test]
+#[ignore = "uses the pinned public map ZIP and an isolated catalog"]
+fn desktop_preview_freezes_the_same_job_as_the_cli_after_explicit_choice() {
+    use crate::evidence::Selection;
+    use crate::job::{
+        JobStore, LivePreparation,
+        tests::{fixture_catalog, test_root},
+    };
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    let path = PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let temporary = test_root();
+    let store = JobStore::open(temporary.path()).unwrap();
+    let mut catalog = fixture_catalog(&store.prepare_zip(&path).unwrap());
+    let mut duplicate = catalog["events"][0]["series"][0]["maps"][0].clone();
+    duplicate["id"] = json!("10000000-0000-4000-8000-000000000010");
+    duplicate["order"] = json!(2);
+    duplicate["target"]["matchMapId"] = duplicate["id"].clone();
+    duplicate["target"]["mapOrder"] = json!(2);
+    catalog["events"][0]["series"][0]["maps"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    // Clues (imperfect starters) sort before the two real targets by ID.
+    // They must not crowd the actionable targets out of a bounded list.
+    let maps = catalog["events"][0]["series"][0]["maps"]
+        .as_array_mut()
+        .unwrap();
+    let clue = maps[0].clone();
+    for row in 0..64 {
+        let mut clue = clue.clone();
+        clue["id"] = json!(format!("00000000-0000-4000-8000-{row:012x}"));
+        clue["target"]["matchMapId"] = clue["id"].clone();
+        clue["lineup"] = json!([]);
+        maps.push(clue);
+    }
+    let first = &catalog["events"][0]["series"][0]["maps"][0];
+    let map_id = first["id"].as_str().unwrap().to_owned();
+    let revision = first["evidenceRevision"].as_str().unwrap().to_owned();
+
+    let catalog = Arc::new(catalog);
+    let respond = move |_: &str, r: Request| {
+        assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+        assert!(r.body.is_empty());
+        (200, "", (*catalog).clone())
+    };
+    let (site, server) =
+        crate::auth::tests::site_server_with(vec![respond.clone(), respond.clone(), respond]);
+    let client = bound(site);
+    let selected_file = temporary.path().join("selected.zip");
+    fs::copy(&path, &selected_file).unwrap();
+    let stop = AtomicBool::new(false);
+    let preview = store
+        .preview_bound(&selected_file, None, &client, &stop)
+        .unwrap();
+    assert_eq!(preview.summary().selected, None);
+    assert!(preview.summary().choices.len() > 64);
+    assert!(
+        preview
+            .summary()
+            .choices
+            .iter()
+            .take(2)
+            .all(|row| row.available)
+    );
+    assert_eq!(
+        preview
+            .summary()
+            .choices
+            .iter()
+            .filter(|c| c.available)
+            .count(),
+        2
+    );
+    assert!(
+        fs::read_dir(temporary.path())
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name().len() != 64)
+    );
+    // Only the host-owned frozen snapshot survives. Preparing the selected
+    // candidate must not reopen or analyze the input a second time.
+    fs::remove_file(selected_file).unwrap();
+    let LivePreparation::Prepared(gui_job) = preview
+        .prepare_bound(&store, &client, &map_id, &stop)
+        .unwrap()
+    else {
+        panic!("expected a frozen job")
+    };
+    let LivePreparation::Prepared(cli_job) = store
+        .prepare_authorized(
+            &path,
+            None,
+            &client,
+            Selection {
+                match_map_id: &map_id,
+                revision: &revision,
+            },
+            &stop,
+        )
+        .unwrap()
+    else {
+        panic!("expected CLI job")
+    };
+    assert_eq!(gui_job.id(), cli_job.id());
+    assert_eq!(gui_job.request_body(), cli_job.request_body());
+    assert_eq!(
+        gui_job.manifest().archive_sha256,
+        cli_job.manifest().archive_sha256
+    );
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "uses a public ZIP and an isolated catalogue with duplicate hash ownership"]
+fn desktop_preview_blocks_a_hash_owned_by_more_than_one_website_target() {
+    use crate::job::{
+        JobStore,
+        preview::PreviewError,
+        tests::{fixture_catalog, test_root},
+    };
+    use std::{path::PathBuf, sync::atomic::AtomicBool};
+
+    let path = PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let temporary = test_root();
+    let store = JobStore::open(temporary.path()).unwrap();
+    let mut catalog = fixture_catalog(&store.prepare_zip(&path).unwrap());
+    let demo = crate::inspect(&path)
+        .unwrap()
+        .provenance
+        .unwrap()
+        .declared_demo_sha256
+        .unwrap();
+    let maps = catalog["events"][0]["series"][0]["maps"]
+        .as_array_mut()
+        .unwrap();
+    let known = &mut maps[0];
+    known["demoSha256"] = json!(demo);
+    known["demoStatus"] = json!("synced");
+    known["importId"] = json!(IMPORT);
+    known["hasArchive"] = json!(true);
+    let map_id = known["id"].as_str().unwrap().to_owned();
+    let mut other = known.clone();
+    other["id"] = json!("10000000-0000-4000-8000-000000000010");
+    other["target"]["matchMapId"] = other["id"].clone();
+    // This row is not a candidate by map name and still owns the same hash.
+    other["mapName"] = json!("de_anubis");
+    other["target"]["expectedMapName"] = json!("de_anubis");
+    maps.push(other);
+    let respond = move |_: &str, request: Request| {
+        assert!(
+            request
+                .line
+                .starts_with("GET /api/integrations/dak/events?")
+        );
+        (200, "", catalog)
+    };
+    let (site, server) = crate::auth::tests::site_server_with(vec![respond]);
+    let client = bound(site);
+    let stop = AtomicBool::new(false);
+    let preview = store.preview_bound(&path, None, &client, &stop).unwrap();
+    assert!(preview.summary().choices.iter().any(|c| c.map_id == map_id));
+    assert!(preview.summary().conflicting_imports);
+    assert_eq!(preview.summary().selected, None);
+    assert!(preview.summary().choices.iter().all(|c| !c.available));
+    assert!(matches!(
+        preview.prepare_bound(&store, &client, &map_id, &stop),
+        Err(PreviewError::InvalidChoice)
+    ));
+    server.join().unwrap();
+}

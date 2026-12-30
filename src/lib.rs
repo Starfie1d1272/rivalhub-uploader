@@ -1,4 +1,4 @@
-//! Offline application service shared by the CLI and future desktop host.
+//! Native application service shared by CLI and desktop.
 
 mod analysis;
 pub mod auth;

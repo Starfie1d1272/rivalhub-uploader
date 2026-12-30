@@ -134,6 +134,12 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    pub(crate) fn selectable(&self) -> bool {
+        matches!(
+            selection(self).0,
+            Disposition::Existing | Disposition::Selected
+        )
+    }
     fn eligible(&self) -> bool {
         !self.conflict
             && !self.different_demo_hash

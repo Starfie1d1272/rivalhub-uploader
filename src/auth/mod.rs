@@ -93,6 +93,12 @@ pub struct StartedPairing {
     expires_at: String,
 }
 
+impl StartedPairing {
+    pub fn authorize_url(&self) -> &str {
+        &self.authorize_url
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "state",
@@ -170,7 +176,7 @@ pub fn targets(site: Site) -> Result<Value, AuthError> {
     targets_with(&Wire::new(site), &NativeVault::available()?)
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingBinding {
     pub origin: String,

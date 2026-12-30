@@ -29,6 +29,8 @@ pub struct Directory {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Event {
+    #[serde(default)]
+    name: String,
     season_id: String,
     teams: Vec<EventTeam>,
     series: Vec<Series>,
@@ -53,6 +55,10 @@ struct RosterMember {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Series {
+    #[serde(default)]
+    team_a_name: String,
+    #[serde(default)]
+    team_b_name: String,
     id: String,
     stage_key: String,
     status: String,
@@ -100,6 +106,54 @@ pub(crate) enum CurrentMap<'a> {
 }
 
 impl Directory {
+    /// Identity-only lookup. Any duplicate hash (even an ineligible map)
+    /// falls back to the regular planner and its explicit review path.
+    pub(crate) fn unique_existing(&self, demo: &str, name: Option<&str>) -> Option<ObservedMap> {
+        let mut matches = self.with_demo_hash(demo);
+        let map = matches.next()?;
+        if matches.next().is_some() || name.is_some_and(|name| name != map.map_name) {
+            return None;
+        }
+        Some(ObservedMap {
+            map_name: map.map_name.clone(),
+            score: [map.score_a?, map.score_b?],
+            declared_demo_sha256: Some(demo.into()),
+            players: Vec::new(),
+            played_utc_day: None,
+        })
+    }
+
+    fn with_demo_hash<'a>(&'a self, demo: &'a str) -> impl Iterator<Item = &'a WebsiteMap> {
+        self.events
+            .iter()
+            .flat_map(|e| &e.series)
+            .flat_map(|s| &s.maps)
+            .filter(move |m| m.demo_sha256.as_deref() == Some(demo))
+    }
+
+    pub(crate) fn demo_hash_count(&self, demo: &str) -> usize {
+        self.with_demo_hash(demo).take(2).count()
+    }
+
+    pub(crate) fn match_label(
+        &self,
+        target: &Target,
+    ) -> Option<(String, String, String, [u32; 2], Option<String>)> {
+        let event = self
+            .events
+            .iter()
+            .find(|e| e.season_id == target.season_id)?;
+        let series = event.series.iter().find(|s| s.id == target.match_id)?;
+        let map = series.maps.iter().find(|m| m.id == target.match_map_id)?;
+        Some((
+            event.name.clone(),
+            series.team_a_name.clone(),
+            series.team_b_name.clone(),
+            [map.score_a?, map.score_b?],
+            map.completed_at.clone(),
+        ))
+    }
+
     pub(crate) fn current_map(&self, selected: Selection<'_>, demo: &str) -> CurrentMap<'_> {
         if self.contract_version != DIRECTORY_SCHEMA {
             return CurrentMap::Changed;

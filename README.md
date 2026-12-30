@@ -47,3 +47,5 @@ The candidate requires the negotiated current/1 archive precondition and its exp
 候选 CI 跨私仓读取使用仅限 DAK 的只读部署键；切换正式依赖时删除本仓 `DAK_CANDIDATE_READ_KEY` 与 DAK 中的 `rivalhub-uploader candidate CI (read only)`。
 
 For isolated serial jobs, see [NDJSON batches and cancellation](docs/batch.md).
+
+For the optional loopback-only GUI, see [the desktop candidate](docs/desktop-candidate.md).

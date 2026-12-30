@@ -45,6 +45,13 @@ pub(super) struct Request {
 pub(super) type Respond = fn(&str, Request) -> (u16, &'static str, Value);
 
 pub(super) fn site_server(steps: Vec<Respond>) -> (Site, std::thread::JoinHandle<()>) {
+    site_server_with(steps)
+}
+
+pub(super) fn site_server_with<R>(steps: Vec<R>) -> (Site, std::thread::JoinHandle<()>)
+where
+    R: FnOnce(&str, Request) -> (u16, &'static str, Value) + Send + 'static,
+{
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.local_addr().unwrap());
     let site = Site::parse(&origin).unwrap();
