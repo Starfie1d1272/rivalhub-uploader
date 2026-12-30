@@ -1,4 +1,5 @@
 use crate::service::{Reply, Request, Service, View};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rivalhub_uploader::{
     auth::Site,
     job::{JobStore, state::Action},
@@ -83,12 +84,23 @@ pub(crate) fn run() -> Result<(), ()> {
         .map_err(|_| ())?;
     let proxy = event_loop.create_proxy();
     let mut web_context = wry::WebContext::new(Some(service.root.join("webview")));
+    let html = include_str!("index.html");
+    // WebView2 describes NavigateToString as a base64 data URI rather than
+    // about:blank. Only permit that exact native-owned document, never an
+    // arbitrary data URL or any remote/navigation destination.
+    let embedded = STANDARD.encode(html);
     let webview = wry::WebViewBuilder::new_with_web_context(&mut web_context)
         .with_incognito(true)
-        .with_html(include_str!("index.html"))
+        .with_html(html)
         .with_initialization_script(include_str!("ui.js"))
         // No subsequent navigation, new windows, custom protocol, or network.
-        .with_navigation_handler(|url| url == "about:blank")
+        .with_navigation_handler(move |url| {
+            url == "about:blank"
+                || url.split_once(',').is_some_and(|(header, body)| {
+                    header.eq_ignore_ascii_case("data:text/html;charset=utf-8;base64")
+                        && body == embedded
+                })
+        })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
             if request.body().len() > 256 {
