@@ -18,6 +18,7 @@ tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
 ureq = { version = "3.3", default-features = false }
 url = "2.5"
+ctrlc = { version = "3.5", features = ["termination"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }

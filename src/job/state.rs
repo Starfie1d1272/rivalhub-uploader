@@ -13,6 +13,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +31,8 @@ pub enum StateError {
     UseSubmit,
     UseResume,
     NoReceipt,
+    Interrupted,
+    EarlierEvidence([u8; 64]),
 }
 impl From<JobError> for StateError {
     fn from(e: JobError) -> Self {
@@ -71,6 +74,7 @@ pub enum FailureCode {
     EvidenceTooLarge,
     ArchiveTooLarge,
     ArchiveStatusUnknown,
+    ArchiveReceiptUnknown,
     ArchivePreconditionUnsupported,
     AttemptLimit,
 }
@@ -262,6 +266,8 @@ pub struct JobState {
     pub job_id: String,
     pub evidence: EvidenceProgress,
     pub archive: ArchiveProgress,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 impl JobState {
     fn new(job: &PreparedJob) -> Self {
@@ -276,6 +282,7 @@ impl JobState {
                 None => EvidenceProgress::Prepared,
             },
             archive: ArchiveProgress::NotStarted,
+            interrupted: false,
         }
     }
     fn valid_for(&self, job: &PreparedJob) -> bool {
@@ -417,6 +424,10 @@ impl JobState {
                 {
                     "wait"
                 }
+                ArchiveProgress::AwaitingReceipt {
+                    last_failure: Some(f),
+                    ..
+                } if f.code == FailureCode::ArchiveReceiptUnknown => "review",
                 ArchiveProgress::AwaitingReceipt { .. } => "resume",
                 ArchiveProgress::Verified { .. } | ArchiveProgress::PresentOnSite
                     if *current == CurrentEvidence::Synced =>
@@ -568,8 +579,32 @@ impl JobStore {
         site: Site,
         action: Action,
     ) -> Result<(PreparedJob, JobState), StateError> {
-        let client = AuthorizedTransport::isolated(site.clone())?;
-        self.execute_authorized(id, &client, action, |binding| check_binding(&site, binding))
+        self.execute_isolated_cancellable(id, site, action, &AtomicBool::new(false))
+    }
+
+    pub fn execute_isolated_cancellable(
+        &self,
+        id: &str,
+        site: Site,
+        action: Action,
+        cancelled: &AtomicBool,
+    ) -> Result<(PreparedJob, JobState), StateError> {
+        let client = AuthorizedTransport::isolated(site)?;
+        self.execute_bound(id, &client, action, cancelled)
+    }
+
+    /// Execute with a pinned isolated session (e.g. a serial batch invocation).
+    pub fn execute_bound(
+        &self,
+        id: &str,
+        client: &AuthorizedTransport,
+        action: Action,
+        cancelled: &AtomicBool,
+    ) -> Result<(PreparedJob, JobState), StateError> {
+        let site = Site::parse(&client.binding().origin)?;
+        self.execute_authorized(id, client, action, cancelled, |binding| {
+            check_binding(&site, binding)
+        })
     }
 
     pub(crate) fn execute_authorized(
@@ -577,6 +612,7 @@ impl JobStore {
         id: &str,
         client: &AuthorizedTransport,
         action: Action,
+        cancelled: &AtomicBool,
         check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
     ) -> Result<(PreparedJob, JobState), StateError> {
         let binding = JobBinding {
@@ -584,6 +620,38 @@ impl JobStore {
             pairing_id: client.binding().pairing_id.clone(),
         };
         let mut locked = self.lock_for_state(id, &binding)?;
+        let stopped = || cancelled.load(Ordering::Relaxed);
+        if stopped() {
+            locked.state.interrupted = true;
+            locked.save()?;
+            return Ok(locked.finish());
+        }
+        let result = self.execute_locked(
+            &mut locked,
+            client,
+            action,
+            &binding,
+            stopped,
+            check_binding,
+        );
+        if stopped() && !matches!(result, Err(StateError::Storage | StateError::Integrity)) {
+            locked.state.interrupted = true;
+            locked.save()?;
+            return Ok(locked.finish());
+        }
+        result?;
+        Ok(locked.finish())
+    }
+
+    fn execute_locked(
+        &self,
+        locked: &mut LockedJob,
+        client: &AuthorizedTransport,
+        action: Action,
+        binding: &JobBinding,
+        stopped: impl Fn() -> bool,
+        check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
         if action == Action::ArchiveRetry
             && !matches!(
                 &locked.state.evidence,
@@ -611,9 +679,66 @@ impl JobStore {
                 }
         ) || matches!(&locked.state.evidence, EvidenceProgress::Rejected { attempts, failure } if !retry_evidence(failure, *attempts, action))
         {
-            return Ok(locked.finish());
+            return Ok(());
+        }
+        let origin = &binding.site_origin;
+        let map_id = locked.job.manifest.match_map_id.clone();
+        let claim_needed = matches!(
+            &locked.state.evidence,
+            EvidenceProgress::Prepared
+                | EvidenceProgress::AwaitingReceipt { .. }
+                | EvidenceProgress::Rejected { .. }
+                | EvidenceProgress::Received {
+                    current: CurrentEvidence::Unconfirmed | CurrentEvidence::Changed,
+                    ..
+                }
+        );
+        let never_sent = matches!(&locked.state.evidence, EvidenceProgress::Prepared);
+        let prior_uncertain = matches!(
+            &locked.state.evidence,
+            EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. }
+        );
+        // Own the map before reading the directory. Taking ownership after
+        // the read could let a resumed job send based on a stale empty map.
+        let new_claim = if claim_needed {
+            self.claim_evidence(origin, &map_id, &locked.job.id)?
+        } else {
+            self.check_claim(origin, &map_id, Some(&locked.job.id))?;
+            false
+        };
+        let result = self.advance_locked(locked, client, action, binding, stopped, check_binding);
+        if (new_claim || never_sent)
+            && !prior_uncertain
+            && !matches!(
+                locked.state.evidence,
+                EvidenceProgress::AwaitingReceipt { .. } | EvidenceProgress::Received { .. }
+            )
+            && !matches!(result, Err(StateError::Integrity | StateError::Storage))
+        {
+            self.release_claim(origin, &map_id, &locked.job.id)?;
+        }
+        result
+    }
+
+    fn advance_locked(
+        &self,
+        locked: &mut LockedJob,
+        client: &AuthorizedTransport,
+        action: Action,
+        binding: &JobBinding,
+        stopped: impl Fn() -> bool,
+        check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        let origin = &binding.site_origin;
+        let map_id = locked.job.manifest.match_map_id.clone();
+        if locked.state.interrupted {
+            locked.state.interrupted = false;
+            locked.save()?;
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
+        if stopped() {
+            return Ok(());
+        }
         if !matches!(
             &locked.state.evidence,
             EvidenceProgress::Received { .. } | EvidenceProgress::Observed { .. }
@@ -624,7 +749,7 @@ impl JobStore {
             } = &locked.state.evidence
                 && f.waits()
             {
-                return Ok(locked.finish());
+                return Ok(());
             }
             let attempts = match &locked.state.evidence {
                 EvidenceProgress::Prepared => 0,
@@ -656,7 +781,7 @@ impl JobStore {
                     };
                 }
                 locked.save()?;
-                return Ok(locked.finish());
+                return Ok(());
             }
             // If a conflict has ever been observed during uncertain recovery,
             // do not infer safety merely because the current receipt disappeared.
@@ -671,7 +796,7 @@ impl JobStore {
                         | FailureCode::AttemptLimit
                 )
             {
-                return Ok(locked.finish());
+                return Ok(());
             }
             let request = locked.job.request.as_ref().ok_or(StateError::Integrity)?;
             if request.body.len() > crate::evidence::MAX_EVIDENCE_BYTES {
@@ -680,19 +805,30 @@ impl JobStore {
                     failure: Failure::local(FailureCode::EvidenceTooLarge),
                 };
                 locked.save()?;
-                return Ok(locked.finish());
+                return Ok(());
             }
-            check_binding(&binding)?;
+            check_binding(binding)?;
+            if stopped() {
+                return Ok(());
+            }
             let prior_uncertain = matches!(
                 &locked.state.evidence,
                 EvidenceProgress::AwaitingReceipt { .. }
             );
             let attempts = attempts + 1;
-            locked.state.evidence = EvidenceProgress::AwaitingReceipt {
-                attempts,
-                last_failure: None,
-            };
+            let prior = std::mem::replace(
+                &mut locked.state.evidence,
+                EvidenceProgress::AwaitingReceipt {
+                    attempts,
+                    last_failure: None,
+                },
+            );
             locked.save()?;
+            if stopped() {
+                locked.state.evidence = prior;
+                locked.save()?;
+                return Ok(());
+            }
             match client.post_evidence(request) {
                 Ok(receipt) => {
                     let record = StoredEvidence::record(receipt);
@@ -704,6 +840,9 @@ impl JobStore {
                         current: CurrentEvidence::Unconfirmed,
                     };
                     locked.save()?;
+                    if stopped() {
+                        return Ok(());
+                    }
                     observed = observe(&locked.job, &client.targets()?)?;
                 }
                 Err(error) => {
@@ -727,9 +866,12 @@ impl JobStore {
                         EvidenceProgress::Rejected { attempts, failure }
                     };
                     locked.save()?;
-                    return Ok(locked.finish());
+                    return Ok(());
                 }
             }
+        }
+        if stopped() {
+            return Ok(());
         }
         let archive_only = locked.job.manifest.existing_import.is_some();
         let (import_id, current) = match &mut locked.state.evidence {
@@ -746,7 +888,12 @@ impl JobStore {
             receipt_current,
             CurrentEvidence::Synced | CurrentEvidence::NeedsAttention
         ) {
-            return Ok(locked.finish());
+            return Ok(());
+        }
+        if !archive_only {
+            // Ownership remains durable until the exact ACK is visible in the
+            // current directory. The upload has then been reconciled.
+            self.release_claim(origin, &map_id, &locked.job.id)?;
         }
         let Observation::Current(map) = observed else {
             unreachable!()
@@ -763,14 +910,26 @@ impl JobStore {
                 attempts,
                 last_failure,
             } => {
-                if last_failure.as_ref().is_some_and(Failure::waits) {
-                    return Ok(locked.finish());
+                if last_failure
+                    .as_ref()
+                    .is_some_and(|f| f.waits() || f.code == FailureCode::ArchiveReceiptUnknown)
+                {
+                    return Ok(());
                 }
                 *attempts
             }
-            _ => return Ok(locked.finish()),
+            _ => return Ok(()),
         };
         if archive_only && map.has_archive != Some(false) {
+            if attempts != 0 {
+                // Presence alone cannot recover an ACK for these exact bytes.
+                locked.state.archive = ArchiveProgress::AwaitingReceipt {
+                    attempts,
+                    last_failure: Some(Failure::local(FailureCode::ArchiveReceiptUnknown)),
+                };
+                locked.save()?;
+                return Ok(());
+            }
             locked.state.archive = if map.has_archive == Some(true) {
                 // Presence is not an acknowledgement of these exact bytes.
                 ArchiveProgress::PresentOnSite
@@ -781,7 +940,7 @@ impl JobStore {
                 }
             };
             locked.save()?;
-            return Ok(locked.finish());
+            return Ok(());
         }
         if attempts == 0 && map.has_archive != Some(false) && action != Action::ArchiveRetry {
             locked.state.archive = if map.has_archive == Some(true) {
@@ -793,7 +952,7 @@ impl JobStore {
                 }
             };
             locked.save()?;
-            return Ok(locked.finish());
+            return Ok(());
         }
         if attempts >= MAX_ATTEMPTS {
             locked.state.archive = ArchiveProgress::Blocked {
@@ -801,7 +960,7 @@ impl JobStore {
                 failure: Failure::local(FailureCode::AttemptLimit),
             };
             locked.save()?;
-            return Ok(locked.finish());
+            return Ok(());
         }
         if !map.archive_precondition_supported
             || !crate::evidence::valid_digest(&locked.job.manifest.evidence_revision)
@@ -811,7 +970,7 @@ impl JobStore {
                 failure: Failure::local(FailureCode::ArchivePreconditionUnsupported),
             };
             locked.save()?;
-            return Ok(locked.finish());
+            return Ok(());
         }
         let Some(bytes) = locked.job.validated_archive.as_deref() else {
             locked.state.archive = ArchiveProgress::Blocked {
@@ -819,15 +978,27 @@ impl JobStore {
                 failure: Failure::local(FailureCode::ArchiveTooLarge),
             };
             locked.save()?;
-            return Ok(locked.finish());
+            return Ok(());
         };
-        check_binding(&binding)?;
+        check_binding(binding)?;
+        if stopped() {
+            return Ok(());
+        }
+        self.check_claim(origin, &map_id, Some(&locked.job.id))?;
         let attempts = attempts + 1;
-        locked.state.archive = ArchiveProgress::AwaitingReceipt {
-            attempts,
-            last_failure: None,
-        };
+        let prior = std::mem::replace(
+            &mut locked.state.archive,
+            ArchiveProgress::AwaitingReceipt {
+                attempts,
+                last_failure: None,
+            },
+        );
         locked.save()?;
+        if stopped() {
+            locked.state.archive = prior;
+            locked.save()?;
+            return Ok(());
+        }
         match client.put_archive(&ArchiveUpload {
             import_id: &import_id,
             match_map_id: &locked.job.manifest.match_map_id,
@@ -860,8 +1031,7 @@ impl JobStore {
             }
         }
         locked.save()?;
-        // Do not retain the ZIP after all possible requests in this invocation.
-        Ok(locked.finish())
+        Ok(())
     }
 }
 

@@ -175,37 +175,67 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     // A nonexistent exporter proves the fast path does not verify or launch it.
     assert!(
         matches!(store.prepare_authorized(&raw, Some(&raw.with_extension("missing-exe")),
-        &client, selection()).unwrap(),
+        &client, selection(), &std::sync::atomic::AtomicBool::new(false)).unwrap(),
         LivePreparation::Existing { synced: true, import_id, .. } if import_id == IMPORT)
     );
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Existing { synced: true, .. }
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::ArchiveStatusUnknown)
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::CurrentTargetChanged)
     ));
     assert!(matches!(
         store
-            .prepare_authorized(&source(), None, &client, selection())
+            .prepare_authorized(
+                &source(),
+                None,
+                &client,
+                selection(),
+                &std::sync::atomic::AtomicBool::new(false)
+            )
             .unwrap(),
         LivePreparation::Review(PreparationReview::ArchivePreconditionUnsupported)
     ));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 
     let LivePreparation::Prepared(job) = store
-        .prepare_authorized(&source(), None, &client, selection())
+        .prepare_authorized(
+            &source(),
+            None,
+            &client,
+            selection(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
         .unwrap()
     else {
         panic!("existing import must produce an archive-only job")
@@ -222,9 +252,13 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         EvidenceProgress::Observed { .. }
     ));
     let blocked = store
-        .execute_authorized(&id, &client, Action::ArchiveRetry, |_| {
-            panic!("old server must not authorize any write")
-        })
+        .execute_authorized(
+            &id,
+            &client,
+            Action::ArchiveRetry,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("old server must not authorize any write"),
+        )
         .unwrap()
         .1;
     assert!(
@@ -232,10 +266,16 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         if failure.code == crate::job::state::FailureCode::ArchivePreconditionUnsupported)
     );
     let upload = store
-        .execute_authorized(&id, &client, Action::ArchiveRetry, |binding| {
-            assert_eq!(binding.pairing_id, ACTIVE);
-            Ok(())
-        })
+        .execute_authorized(
+            &id,
+            &client,
+            Action::ArchiveRetry,
+            &std::sync::atomic::AtomicBool::new(false),
+            |binding| {
+                assert_eq!(binding.pairing_id, ACTIVE);
+                Ok(())
+            },
+        )
         .unwrap()
         .1;
     assert_eq!(upload.execution_exit(), 0);
@@ -251,10 +291,22 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     // Reopening the same job does not lose known archive bytes/receipt, and a
     // later replacement import is not allowed to borrow that receipt.
     let _ = store
-        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .execute_authorized(
+            &id,
+            &client,
+            Action::Resume,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("never writes"),
+        )
         .unwrap();
     let (_, changed) = store
-        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .execute_authorized(
+            &id,
+            &client,
+            Action::Resume,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| panic!("never writes"),
+        )
         .unwrap();
     assert!(matches!(
         changed.evidence,
@@ -457,4 +509,422 @@ fn candidate_mutations_open_no_connection_for_remote_or_unbound_identity() {
         AuthorizedTransport::isolated_with(local, &vault),
         Err(AuthError::NoPairingIdentity)
     ));
+}
+
+#[test]
+#[ignore = "uses the pinned public map ZIP and a loopback HTTP site"]
+fn cancelled_mutations_reopen_receipts_and_reconcile_before_exact_archive_retry() {
+    use crate::{
+        evidence::{Directory, Selection},
+        job::{
+            JobBinding, JobStore,
+            state::{Action, ArchiveProgress, EvidenceProgress},
+            tests::{fixture_catalog, test_root},
+        },
+    };
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static OBSERVATION: OnceLock<(Value, String, String)> = OnceLock::new();
+    static ARCHIVE: OnceLock<(String, u64)> = OnceLock::new();
+    const ROW: &str = "/events/0/series/0/maps/0";
+
+    fn directory(r: Request, current: bool, archive: bool) -> Value {
+        assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+        assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+        let (pending, demo, _) = OBSERVATION.get().unwrap();
+        let mut value = pending.clone();
+        let map = value.pointer_mut(ROW).unwrap();
+        if current {
+            map["demoStatus"] = json!("synced");
+            map["demoSha256"] = json!(demo);
+            map["importId"] = json!(IMPORT);
+        }
+        map["hasArchive"] = json!(archive);
+        value
+    }
+    fn archive(r: &Request) -> (&str, u64) {
+        assert_eq!(
+            r.line,
+            format!("PUT /api/integrations/dak/imports/{IMPORT}/archive HTTP/1.1")
+        );
+        assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+        assert_eq!(r.headers["x-archive-current-map"], MAP);
+        assert_eq!(r.headers["x-archive-current-revision"], REVISION);
+        let (hash, bytes) = ARCHIVE.get().unwrap();
+        assert_eq!(fingerprint(&r.body), *hash);
+        assert_eq!(r.body.len() as u64, *bytes);
+        (hash, *bytes)
+    }
+
+    let (site, worker) = site_server(vec![
+        |_, r| (200, "", directory(r, false, false)),
+        |_, r| {
+            let (_, demo, key) = OBSERVATION.get().unwrap();
+            assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
+            assert_eq!(r.headers["idempotency-key"], *key);
+            STOP.store(true, Ordering::Relaxed);
+            (
+                200,
+                "",
+                json!({"status":"synced","importId":IMPORT,"matchMapId":MAP,"demoSha256":demo,"issues":[]}),
+            )
+        },
+        |_, r| (200, "", directory(r, true, false)),
+        |_, r| {
+            archive(&r);
+            STOP.store(true, Ordering::Relaxed);
+            // The server consumed the bytes, but the client has no valid ACK.
+            (503, "", json!({}))
+        },
+        |_, r| (200, "", directory(r, true, true)),
+        |_, r| {
+            let (hash, bytes) = archive(&r);
+            (
+                200,
+                "",
+                json!({"status":"already_stored","importId":IMPORT,
+                "archiveSha256":hash,"byteSize":bytes,"precondition":"current/1"}),
+            )
+        },
+    ]);
+    let client = bound(site.clone());
+    let root = test_root();
+    let store = JobStore::open(root.path()).unwrap();
+    let source = std::path::PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let map = store.prepare_zip(&source).unwrap();
+    let mut catalog = fixture_catalog(&map);
+    catalog["archivePrecondition"] = json!("current/1");
+    let row = catalog.pointer_mut(ROW).unwrap();
+    row["target"]["evidenceRevision"] = json!(REVISION);
+    row["evidenceRevision"] = json!(REVISION);
+    let job = store
+        .freeze(
+            map,
+            JobBinding {
+                site_origin: site.origin().into(),
+                pairing_id: ACTIVE.into(),
+            },
+            &Directory::deserialize(catalog.clone()).unwrap(),
+            Selection {
+                match_map_id: MAP,
+                revision: REVISION,
+            },
+        )
+        .unwrap();
+    let m = job.manifest();
+    OBSERVATION
+        .set((
+            catalog,
+            m.demo_sha256.clone(),
+            m.idempotency_key.clone().unwrap(),
+        ))
+        .unwrap();
+    ARCHIVE
+        .set((m.archive_sha256.clone(), m.archive_bytes))
+        .unwrap();
+    let id = job.id().to_owned();
+    drop(job);
+
+    let run = |action| {
+        store
+            .execute_authorized(&id, &client, action, &STOP, |_| Ok(()))
+            .unwrap()
+            .1
+    };
+    STOP.store(true, Ordering::Relaxed);
+    let before_write = run(Action::Submit);
+    assert!(before_write.interrupted);
+    assert_eq!(before_write.evidence, EvidenceProgress::Prepared);
+    STOP.store(false, Ordering::Relaxed);
+
+    let post = run(Action::Submit);
+    assert!(post.interrupted);
+    assert!(
+        matches!(post.evidence, EvidenceProgress::Received { .. }),
+        "{post:?}"
+    );
+    assert_eq!(post.archive, ArchiveProgress::NotStarted);
+    assert_eq!(store.status(&id).unwrap().1, post);
+    STOP.store(false, Ordering::Relaxed);
+
+    let put = run(Action::Resume);
+    assert!(put.interrupted);
+    assert!(matches!(
+        put.archive,
+        ArchiveProgress::AwaitingReceipt { attempts: 1, .. }
+    ));
+    assert_eq!(store.status(&id).unwrap().1, put);
+    STOP.store(false, Ordering::Relaxed);
+
+    let reconciled = run(Action::Resume);
+    assert!(!reconciled.interrupted);
+    assert!(matches!(
+        reconciled.archive,
+        ArchiveProgress::Verified { .. }
+    ));
+    assert_eq!(reconciled.execution_exit(), 0);
+    worker.join().unwrap();
+}
+
+#[test]
+#[ignore = "uses the pinned public map ZIP and a loopback HTTP site"]
+fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packages() {
+    use crate::{
+        evidence::{Directory, Selection},
+        job::{
+            JobBinding, JobStore, LivePreparation,
+            state::{Action, EvidenceProgress, StateError},
+            tests::{fixture_catalog, test_root},
+        },
+    };
+    use std::{
+        fs::File,
+        io::{self, Write},
+        path::Path,
+        sync::{Barrier, OnceLock, atomic::AtomicBool},
+    };
+
+    const OTHER: &str = "10000000-0000-4000-8000-000000000011";
+    const OTHER_RAW: &str = "synthetic independently archived Demo";
+    static READ_GATE: OnceLock<(Barrier, Barrier)> = OnceLock::new();
+    static CLAIM_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static OBSERVATION: OnceLock<(Value, String, String)> = OnceLock::new();
+
+    fn repack(source: &Path, target: &Path) {
+        let mut input = zip::ZipArchive::new(File::open(source).unwrap()).unwrap();
+        let mut output = zip::ZipWriter::new(File::create(target).unwrap());
+        for n in 0..input.len() {
+            let mut file = input.by_index(n).unwrap();
+            let name = file.name().unwrap().into_owned();
+            output
+                .start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            if name == "manifest.json" {
+                let mut manifest: Value = serde_json::from_reader(file).unwrap();
+                manifest["exportedAt"] = json!("2026-06-01T00:00:00Z");
+                output
+                    .write_all(&serde_json::to_vec(&manifest).unwrap())
+                    .unwrap();
+            } else {
+                io::copy(&mut file, &mut output).unwrap();
+            }
+        }
+        output.finish().unwrap();
+    }
+
+    fn pending(r: Request, other: bool) -> Value {
+        assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+        let (catalog, _, _) = OBSERVATION.get().unwrap();
+        let mut value = catalog.clone();
+        if other {
+            let maps = value["events"][0]["series"][0]["maps"]
+                .as_array_mut()
+                .unwrap();
+            let mut unrelated = maps[0].clone();
+            unrelated["id"] = json!(OTHER);
+            unrelated["target"]["matchMapId"] = json!(OTHER);
+            unrelated["demoSha256"] = json!(fingerprint(OTHER_RAW));
+            unrelated["importId"] = json!(IMPORT);
+            unrelated["demoStatus"] = json!("synced");
+            unrelated["hasArchive"] = json!(true);
+            maps.push(unrelated);
+        }
+        value
+    }
+    fn current(r: Request, has_archive: bool) -> Value {
+        let mut value = pending(r, false);
+        let (_, demo, _) = OBSERVATION.get().unwrap();
+        let map = &mut value["events"][0]["series"][0]["maps"][0];
+        map["demoSha256"] = json!(demo);
+        map["importId"] = json!(IMPORT);
+        map["demoStatus"] = json!("synced");
+        if has_archive {
+            map["hasArchive"] = json!(true);
+        }
+        value
+    }
+    fn assert_original(r: &Request) {
+        let (_, _, key) = OBSERVATION.get().unwrap();
+        assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
+        assert_eq!(r.headers["idempotency-key"], *key);
+    }
+
+    READ_GATE.set((Barrier::new(2), Barrier::new(2))).unwrap();
+    let (site, worker) = site_server(vec![
+        |_, r| {
+            let value = pending(r, false);
+            let (entered, release) = READ_GATE.get().unwrap();
+            entered.wait();
+            release.wait();
+            (200, "", value)
+        },
+        |_, r| {
+            assert_original(&r);
+            // The body was transmitted; the origin cannot yet establish that it committed.
+            (503, "", json!({}))
+        },
+        |_, r| (200, "", pending(r, false)),
+        |_, r| (200, "", current(r, true)),
+        |_, r| (200, "", pending(r, true)),
+        |_, r| (200, "", pending(r, false)),
+        |_, r| {
+            assert_original(&r);
+            assert!(
+                CLAIM_PATH.get().unwrap().is_file(),
+                "legacy attempt reclaimed the fence before sending"
+            );
+            let (_, demo, _) = OBSERVATION.get().unwrap();
+            (
+                200,
+                "",
+                json!({"status":"synced","importId":IMPORT,"matchMapId":MAP,
+                "demoSha256":demo,"issues":[]}),
+            )
+        },
+        |_, r| (200, "", current(r, false)),
+        |_, r| (200, "", current(r, true)),
+    ]);
+    let client = bound(site.clone());
+    let root = test_root();
+    let scratch = tempfile::tempdir().unwrap();
+    let actual = std::path::PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let repacked = scratch.path().join("alternate.zip");
+    repack(&actual, &repacked);
+    let unconnected = scratch.path().join("other.dem");
+    std::fs::write(&unconnected, OTHER_RAW).unwrap();
+
+    let store = JobStore::open(root.path()).unwrap();
+    let map = store.prepare_zip(&actual).unwrap();
+    let mut catalog = fixture_catalog(&map);
+    let row = &mut catalog["events"][0]["series"][0]["maps"][0];
+    row["target"]["evidenceRevision"] = json!(REVISION);
+    row["evidenceRevision"] = json!(REVISION);
+    let selection = || Selection {
+        match_map_id: MAP,
+        revision: REVISION,
+    };
+    let binding = JobBinding {
+        site_origin: site.origin().into(),
+        pairing_id: ACTIVE.into(),
+    };
+    let freeze = |map| {
+        store
+            .freeze(
+                map,
+                binding.clone(),
+                &Directory::deserialize(catalog.clone()).unwrap(),
+                selection(),
+            )
+            .unwrap()
+    };
+    let original = freeze(map);
+    let alternate = freeze(store.prepare_zip(&repacked).unwrap());
+    assert_eq!(
+        original.manifest().demo_sha256,
+        alternate.manifest().demo_sha256
+    );
+    assert_ne!(original.id(), alternate.id());
+    assert_ne!(
+        original.manifest().idempotency_key,
+        alternate.manifest().idempotency_key
+    );
+    let m = original.manifest();
+    OBSERVATION
+        .set((
+            catalog,
+            m.demo_sha256.clone(),
+            m.idempotency_key.clone().unwrap(),
+        ))
+        .unwrap();
+
+    let signal = AtomicBool::new(false);
+    let run = |store: &JobStore, job: &str, action| {
+        store.execute_authorized(job, &client, action, &signal, |_| Ok(()))
+    };
+
+    let reopened = JobStore::open(root.path()).unwrap();
+    let blocked = |error| matches!(error, StateError::EarlierEvidence(owner) if owner.as_slice() == original.id().as_bytes());
+    let pending_state = std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(&store, original.id(), Action::Submit));
+        let (entered, release) = READ_GATE.get().unwrap();
+        entered.wait();
+        // The owner's GET has not been answered and no POST has started.
+        // The competing job must not establish a stale empty-directory view.
+        let overlap = run(&reopened, alternate.id(), Action::Submit);
+        release.wait();
+        assert!(blocked(overlap.err().unwrap()));
+        first.join().unwrap().unwrap().1
+    });
+    assert!(matches!(
+        pending_state.evidence,
+        EvidenceProgress::AwaitingReceipt { attempts: 1, .. }
+    ));
+
+    // New store instance mimics restart. Both explicit frozen-job and new
+    // source paths expose the original owner; neither transmits new content.
+    assert!(blocked(
+        run(&reopened, alternate.id(), Action::Submit)
+            .err()
+            .unwrap()
+    ));
+    assert!(blocked(
+        reopened
+            .prepare_authorized(&repacked, None, &client, selection(), &signal)
+            .err()
+            .unwrap()
+    ));
+
+    assert!(blocked(
+        reopened
+            .prepare_authorized(&repacked, None, &client, selection(), &signal)
+            .err()
+            .unwrap()
+    ));
+    assert!(matches!(
+        reopened
+            .prepare_authorized(
+                &unconnected,
+                Some(Path::new("not-needed")),
+                &client,
+                Selection {
+                    match_map_id: OTHER,
+                    revision: REVISION
+                },
+                &signal
+            )
+            .unwrap(),
+        LivePreparation::Existing { synced: true, .. }
+    ));
+    // Older private candidates already wrote the per-job state but did not
+    // have a reservation. Reopening the original must preserve the attempt
+    // and install ownership before doing any exact retry.
+    let claim = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "claim"))
+        .unwrap();
+    std::fs::remove_file(&claim).unwrap();
+    CLAIM_PATH.set(claim).unwrap();
+    assert_eq!(reopened.status(original.id()).unwrap().1, pending_state);
+    let reconciled = run(&reopened, original.id(), Action::Resume).unwrap().1;
+    assert!(matches!(
+        reconciled.evidence,
+        EvidenceProgress::Received { .. }
+    ));
+    assert!(!std::fs::read_dir(root.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".claim")
+    }));
+    // After release the competing job must read again. The map is now
+    // occupied, so even this explicit attempt cannot reach Evidence POST.
+    let after = run(&reopened, alternate.id(), Action::Submit).unwrap().1;
+    assert!(matches!(after.evidence, EvidenceProgress::Review { .. }));
+    worker.join().unwrap();
 }

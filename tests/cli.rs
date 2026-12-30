@@ -394,3 +394,111 @@ fn rewrite_weapon_alias_fixture(source: &std::path::Path, dest: &std::path::Path
     }
     out.finish().unwrap();
 }
+
+fn batch_root() -> tempfile::TempDir {
+    #[cfg(windows)]
+    {
+        tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        tmp
+    }
+}
+
+#[test]
+fn batch_ndjson_keeps_row_failures_in_order_after_an_oversized_line() {
+    use std::io::Write;
+    let tmp = Temp::new();
+    let list = tmp.0.join("batch 测试.ndjson");
+    let root = batch_root();
+    let mut file = fs::File::create(&list).unwrap();
+    writeln!(file, "{}", "x".repeat(32 * 1024 + 1)).unwrap();
+    writeln!(
+        file,
+        "{{\"action\":\"prepare_submit\",\"source\":\"not-used.zip\"}}"
+    )
+    .unwrap();
+    write!(file, "{{\"action\":\"submit\",\"jobId\":\"invalid\"}}").unwrap();
+    drop(file);
+    let output = Command::new(env!("CARGO_BIN_EXE_rivalhub-uploader"))
+        .arg("batch")
+        .arg(&list)
+        .arg("--job-root")
+        .arg(root.path())
+        .args(["--site", "http://127.0.0.1:1", "--isolated", "--ndjson"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (i, expected) in [
+        "BATCH_ROW_TOO_LARGE",
+        "BATCH_INVALID_ROW",
+        "BATCH_INVALID_ROW",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(rows[i]["resultSchema"], "rivalhub-uploader-result/1");
+        assert_eq!(rows[i]["line"], i + 1);
+        assert_eq!(rows[i]["code"], expected);
+    }
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("not-used"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("processing line 3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_stops_the_native_batch_with_exit_130_and_json_results() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let tmp = Temp::new();
+    let list = tmp.0.join("jobs.ndjson");
+    let mut file = fs::File::create(&list).unwrap();
+    // With stdout piped and not yet read, the child can't finish this batch
+    // before the test signals it. No network or credentials are used.
+    file.write_all(&b"{}\n".repeat(50_000)).unwrap();
+    drop(file);
+    let root = batch_root();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rivalhub-uploader"))
+        .arg("batch")
+        .arg(&list)
+        .arg("--job-root")
+        .arg(root.path())
+        .args(["--site", "http://127.0.0.1:1", "--isolated", "--ndjson"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut progress = String::new();
+    stderr.read_line(&mut progress).unwrap();
+    assert!(progress.contains("processing line 1"));
+    assert!(
+        Command::new("kill")
+            .args(["-s", "INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let drain =
+        std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()).unwrap());
+    let output = child.wait_with_output().unwrap();
+    drain.join().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(rows.len() < 50_000);
+    assert_eq!(rows.last().unwrap()["code"], "CANCELLED");
+}

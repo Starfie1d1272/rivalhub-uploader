@@ -45,3 +45,5 @@ The candidate requires the negotiated current/1 archive precondition and its exp
 现阶段在私有仓锁定 DAK Git 候选，沿用其 CS2DF reader 与 Toolkit Game Data 快照。正式分发切换至正式发行依赖，并按 SPEC-021 的联调、签名和升级验收单独批准。现阶段不发布应用，也不向网站提交。
 
 候选 CI 跨私仓读取使用仅限 DAK 的只读部署键；切换正式依赖时删除本仓 `DAK_CANDIDATE_READ_KEY` 与 DAK 中的 `rivalhub-uploader candidate CI (read only)`。
+
+For isolated serial jobs, see [NDJSON batches and cancellation](docs/batch.md).

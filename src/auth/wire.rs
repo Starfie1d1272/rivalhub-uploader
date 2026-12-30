@@ -47,7 +47,7 @@ impl Site {
         &self.origin
     }
 
-    pub(super) fn is_loopback(&self) -> bool {
+    pub fn is_loopback(&self) -> bool {
         self.loopback
     }
 
