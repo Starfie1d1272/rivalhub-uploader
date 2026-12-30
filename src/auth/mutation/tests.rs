@@ -281,9 +281,13 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     assert_eq!(reused.id(), id);
     assert_eq!(
         store
-            .execute_authorized(&id, &client, Action::Submit, &signal, |_| panic!(
-                "no write"
-            ))
+            .execute_authorized(
+                &id,
+                &client,
+                Action::SubmitPreparedArchive,
+                &signal,
+                |_| panic!("no write")
+            )
             .unwrap()
             .1,
         expired

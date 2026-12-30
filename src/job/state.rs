@@ -52,6 +52,13 @@ pub enum Action {
     Submit,
     Resume,
     ArchiveRetry,
+    SubmitPreparedArchive,
+}
+
+impl Action {
+    fn is_explicit_recovery(self) -> bool {
+        matches!(self, Self::Resume | Self::ArchiveRetry)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -710,7 +717,7 @@ impl JobStore {
         stopped: impl Fn() -> bool,
         check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
     ) -> Result<(), StateError> {
-        if action == Action::ArchiveRetry
+        if matches!(action, Action::ArchiveRetry | Action::SubmitPreparedArchive)
             && !matches!(
                 &locked.state.evidence,
                 EvidenceProgress::Received { .. } | EvidenceProgress::Observed { .. }
@@ -719,7 +726,7 @@ impl JobStore {
             return Err(StateError::NoReceipt);
         }
         let stale = locked.state.needs_reconcile();
-        if stale && action == Action::Submit {
+        if stale && !action.is_explicit_recovery() {
             // A source-driven batch row is not approval to recover an old job.
             // A prior interruption is historical, not this command's exit.
             if locked.state.interrupted {
@@ -804,7 +811,7 @@ impl JobStore {
             locked.save()?;
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
-        if stopped() || (locked.state.needs_reconcile() && action == Action::Submit) {
+        if stopped() || (locked.state.needs_reconcile() && !action.is_explicit_recovery()) {
             return Ok(());
         }
         if !matches!(
@@ -974,11 +981,11 @@ impl JobStore {
         // The send gate uses age, not the previous status: a fresh response
         // may have restored an exact import previously marked Changed.
         let stale = locked.state.review_window_elapsed_at(now());
-        if stale && action == Action::Submit {
+        if stale && !action.is_explicit_recovery() {
             return Ok(());
         }
-        let action = match (archive_only, action) {
-            (true, Action::Submit) => Action::ArchiveRetry,
+        let action = match action {
+            Action::SubmitPreparedArchive => Action::ArchiveRetry,
             _ => action,
         };
         let attempts = match &locked.state.archive {
