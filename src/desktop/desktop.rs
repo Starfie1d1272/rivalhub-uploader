@@ -28,6 +28,7 @@ enum Command {
     Pick,
     PairStart,
     PairOpen,
+    OpenSite,
     PairPoll,
     Cancel,
     Submit { index: usize, generation: u64 },
@@ -258,8 +259,15 @@ pub(crate) fn run() -> Result<(), ()> {
                         recovery.clear();
                         (Request::PairStart, "正在发起配对…")
                     }
-                    Command::PairOpen => {
-                        if let Some(url) = approval.clone().filter(|_| !opening_browser) {
+                    Command::PairOpen | Command::OpenSite => {
+                        // The site is the literal isolated origin validated at startup,
+                        // never a URL supplied by the renderer.
+                        let url = if matches!(command, Command::OpenSite) {
+                            Some(origin.clone())
+                        } else {
+                            approval.clone()
+                        };
+                        if let Some(url) = url.filter(|_| !opening_browser) {
                             opening_browser = true;
                             let report = browser_result.clone();
                             #[cfg(target_os = "macos")]

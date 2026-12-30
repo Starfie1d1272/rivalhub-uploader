@@ -32,7 +32,7 @@ window.addEventListener("DOMContentLoaded", () => {
   function lock() {
     const batchActive = activeBatch();
     el("pick").disabled = busy || batchActive || !connected;
-    el("start").disabled = el("repair").disabled = busy || batchActive;
+    el("start").disabled = el("repair").disabled = el("site-open").disabled = busy || batchActive;
     el("open").disabled = el("poll").disabled = busy;
     el("jobs").disabled = busy || batchActive;
     for (const button of el("recover-action").querySelectorAll("button")) button.disabled = busy || batchActive;
@@ -135,7 +135,7 @@ window.addEventListener("DOMContentLoaded", () => {
       el("step-one").hidden = connected;
       el("step-check").hidden = !connected;
       el("step-select").className = connected ? "current" : "";
-      el("connected").hidden = el("repair").hidden = !connected;
+      el("connected").hidden = el("repair").hidden = el("site-open").hidden = !connected;
       el("connect-form").hidden = connected;
       text("pair", data.status);
       el("pair").hidden = connected || data.status === "请配对设备";

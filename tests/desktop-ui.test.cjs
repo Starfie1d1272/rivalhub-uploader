@@ -36,10 +36,12 @@ test("legacy layout projects native queue and dispatches only its displayed oppo
   vm.runInNewContext(source, {window, document: {
     getElementById: el,
     createElement: tag => new Control(tag),
-    querySelectorAll: () => [],
+    querySelectorAll: () => { el("site-open").dataset.action = "open_site"; return [el("site-open")]; },
   }});
   window.ui.render({kind:"pair", connected:true, status:"设备已配对", can_open:false});
   assert.equal(el("connection-status").textContent, "已连接 RivalHub");
+  el("site-open").events.click();
+  assert.deepEqual(messages.at(-1), {action:"open_site"});
 
   const one = {id:"row-1",name:"第一场.dem",phase:"selecting",message:"等待选择",retryable:false};
   const two = {id:"row-2",name:"第二场.zip",phase:"waiting",message:"等待处理",retryable:false};
