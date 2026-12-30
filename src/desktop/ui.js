@@ -1,13 +1,14 @@
 window.addEventListener("DOMContentLoaded", () => {
   "use strict";
   let activeJob = null;
+  let activePreview = null;
   let jobIds = [];
   const el = id => document.getElementById(id);
   const send = (action, rest = {}) => window.ipc.postMessage(JSON.stringify({action, ...rest}));
   const text = (id, value) => { el(id).textContent = value; };
   function lock(busy) {
     document.querySelectorAll("button[data-action], #recover, select").forEach(control => { control.disabled = busy; });
-    el("submit").disabled = busy || el("map").selectedIndex <= 0 || el("map").selectedOptions[0].disabled;
+    el("submit").disabled = busy || activePreview == null || el("map").selectedIndex <= 0 || el("map").selectedOptions[0].disabled;
     el("busy").hidden = el("cancel").hidden = !busy;
   }
   function options(id, rows) {
@@ -17,6 +18,10 @@ window.addEventListener("DOMContentLoaded", () => {
       return option;
     }));
     el(id).selectedIndex = 0;
+  }
+  function forgetPreview() {
+    activePreview = null;
+    el("selection").hidden = true;
   }
   function forgetJob(resetSelection = true) {
     activeJob = null;
@@ -51,6 +56,7 @@ window.addEventListener("DOMContentLoaded", () => {
       el("open").hidden = !data.can_open;
       el("poll").hidden = !data.can_open;
     } else if (data.kind === "preview") {
+      activePreview = data.generation;
       el("selection").hidden = false;
       text("map-title", data.map + " · " + data.score.join(":"));
       options("map", data.rows);
@@ -73,10 +79,10 @@ window.addEventListener("DOMContentLoaded", () => {
       text("status", data.notice || (data.interrupted ? "已取消，可在此查看进度。" :
         ({ review: "请核对当前任务。", pair: "重新配对后查看进度。", wait: "请稍后查看任务。", upgrade: "需要更新上传器。" })[data.next] || ""));
     } else if (data.kind === "previewExpired") {
-      el("selection").hidden = true;
+      forgetPreview();
       text("status", "预览已过期，请重新选择文件。");
     } else if (data.kind === "note") {
-      el("selection").hidden = true;
+      forgetPreview();
       forgetJob();
       text("status", data.text);
     }
@@ -87,6 +93,7 @@ window.addEventListener("DOMContentLoaded", () => {
     site(origin) { text("site", origin); },
     status(message) { text("status", message); },
     clearJob() { forgetJob(); },
+    clearPreview() { forgetPreview(); },
     progress({message, cancellable}) {
       text("status", message);
       lock(true);
@@ -96,7 +103,7 @@ window.addEventListener("DOMContentLoaded", () => {
   };
   document.querySelectorAll("button[data-action]").forEach(button => {
     button.addEventListener("click", () => {
-      if (["jobs", "pair_start"].includes(button.dataset.action)) el("selection").hidden = true;
+      if (["jobs", "pair_start", "pair_poll", "cancel"].includes(button.dataset.action)) forgetPreview();
       if (["jobs", "pair_start", "pair_poll"].includes(button.dataset.action)) forgetJob();
       send(button.dataset.action);
     });
@@ -114,10 +121,11 @@ window.addEventListener("DOMContentLoaded", () => {
     send("recover", context);
   });
   el("submit").addEventListener("click", () => {
-    if (el("map").selectedIndex > 0) {
-      el("selection").hidden = true;
+    if (activePreview != null && el("map").selectedIndex > 0) {
+      const selection = {index:Number(el("map").value), generation:activePreview};
+      forgetPreview();
       forgetJob();
-      send("submit", {index:Number(el("map").value)});
+      send("submit", selection);
     }
   });
   send("ready");

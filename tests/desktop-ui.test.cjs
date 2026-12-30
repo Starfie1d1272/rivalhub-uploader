@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 // Exercise the shipped renderer and IPC click handlers without a WebView.
-test("recovery shows exactly the job it will act on, then clears on the placeholder", () => {
+test("recovery and preview submission use the exact displayed opportunity", () => {
   class Control {
     constructor() {
       this.options = [];
@@ -56,4 +56,21 @@ test("recovery shows exactly the job it will act on, then clears on the placehol
   const count = messages.length;
   el("recover").events.click();
   assert.equal(messages.length, count);
+
+  const preview = (map, generation) => ({
+    kind:"preview", map, generation, score:[13,10], selected:0,
+    rows:[{label:map, enabled:true}], truncated:false, conflicting_imports:false,
+  });
+  window.ui.render(preview("Ancient", 4));
+  window.ui.render(preview("Nuke", 5));
+  assert.equal(el("map-title").textContent, "Nuke · 13:10");
+  el("submit").events.click();
+  assert.deepEqual(messages.at(-1), {action:"submit", index:0, generation:5});
+  const used = messages.length;
+  el("submit").events.click();
+  assert.equal(messages.length, used);
+  window.ui.render(preview("Mirage", 6));
+  window.ui.render({kind:"previewExpired"});
+  el("submit").events.click();
+  assert.equal(messages.length, used);
 });

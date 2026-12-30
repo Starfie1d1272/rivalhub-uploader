@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::Duration,
@@ -39,6 +39,7 @@ pub(crate) enum View {
         can_open: bool,
     },
     Preview {
+        generation: u64,
         map: String,
         score: [u32; 2],
         rows: Vec<Row>,
@@ -67,7 +68,7 @@ pub(crate) enum View {
 #[derive(Serialize)]
 pub(crate) struct Row {
     label: String,
-    enabled: bool,
+    pub(crate) enabled: bool,
 }
 
 pub(crate) struct Reply {
@@ -118,6 +119,9 @@ impl Service {
         let mut preview: Option<Preview> = None;
         let mut approval: Option<String> = None;
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                preview = None;
+            }
             if preview.as_ref().is_some_and(Preview::expired) {
                 preview = None;
                 publish(Reply {
@@ -174,6 +178,7 @@ impl Service {
                             const DISPLAY_LIMIT: usize = 64;
                             let summary = result.summary();
                             let view = View::Preview {
+                                generation: 0,
                                 map: safe_text(&summary.map),
                                 score: summary.score,
                                 rows: summary

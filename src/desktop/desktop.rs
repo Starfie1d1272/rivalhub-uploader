@@ -29,7 +29,7 @@ enum Command {
     PairOpen,
     PairPoll,
     Cancel,
-    Submit { index: usize },
+    Submit { index: usize, generation: u64 },
     Jobs,
     Inspect { index: usize },
     ClearJob,
@@ -116,11 +116,11 @@ pub(crate) fn run() -> Result<(), ()> {
     let mut busy = false;
     let mut closing = false;
     let mut approval = None::<String>;
-    let mut recovery = Recovery::default();
+    let mut recovery = Presented::default();
     let mut opening_browser = false;
     let browser_result = event_loop.create_proxy();
     let mut jobs = Vec::<String>::new();
-    let mut has_preview = false;
+    let mut preview = Presented::default();
     let send_json = move |method: &str, value: serde_json::Value| {
         // Only fixed method names, and serialized host data as a single JSON
         // argument. Rendering uses textContent, never innerHTML.
@@ -136,6 +136,8 @@ pub(crate) fn run() -> Result<(), ()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                preview.clear();
+                recovery.clear();
                 shutdown(&cancel, &mut sender, &mut worker, !busy);
                 if busy {
                     closing = true;
@@ -157,6 +159,11 @@ pub(crate) fn run() -> Result<(), ()> {
                     *flow = ControlFlow::Exit;
                     return;
                 }
+                if matches!(view, View::Preview { .. }) && cancel.load(Ordering::Relaxed) {
+                    view = View::Note {
+                        text: "已取消。"
+                    };
+                }
                 match &mut view {
                     View::Pair { .. } => approval = authorize_url,
                     View::Jobs { rows } => jobs = rows.iter().map(|row| row.0.clone()).collect(),
@@ -166,12 +173,18 @@ pub(crate) fn run() -> Result<(), ()> {
                         generation,
                         ..
                     } => {
-                        *generation = recovery.show(id, action(next));
+                        *generation =
+                            recovery.show(action(next).map(|action| (id.clone(), action)));
                     }
-                    View::Preview { .. } => has_preview = true,
-                    View::PreviewExpired => has_preview = false,
+                    View::Preview {
+                        generation, rows, ..
+                    } => {
+                        *generation = preview
+                            .show(Some(rows.iter().map(|row| row.enabled).collect::<Vec<_>>()));
+                    }
+                    View::PreviewExpired => preview.clear(),
                     View::Note { .. } => {
-                        has_preview = false;
+                        preview.clear();
                         recovery.clear();
                     }
                 };
@@ -193,6 +206,7 @@ pub(crate) fn run() -> Result<(), ()> {
                 }
             }
             Event::UserEvent(UiEvent::Command(Command::Cancel)) if busy => {
+                preview.clear();
                 cancel.store(true, Ordering::Relaxed);
                 send_json(
                     "progress",
@@ -207,7 +221,7 @@ pub(crate) fn run() -> Result<(), ()> {
                     }
                     Command::PairStart => {
                         approval = None;
-                        has_preview = false;
+                        preview.clear();
                         recovery.clear();
                         (Request::PairStart, "正在发起配对…")
                     }
@@ -226,6 +240,7 @@ pub(crate) fn run() -> Result<(), ()> {
                         return;
                     }
                     Command::PairPoll => {
+                        preview.clear();
                         recovery.clear();
                         (Request::PairPoll, "正在确认授权…")
                     }
@@ -237,18 +252,24 @@ pub(crate) fn run() -> Result<(), ()> {
                         else {
                             return;
                         };
-                        has_preview = false;
+                        preview.clear();
                         recovery.clear();
                         send_json("clearJob", serde_json::Value::Null);
+                        send_json("clearPreview", serde_json::Value::Null);
                         (Request::Preview(path), "正在读取文件和匹配比赛…")
                     }
-                    Command::Submit { index } if has_preview && index < 64 => {
-                        has_preview = false;
+                    Command::Submit { index, generation } => {
+                        if preview
+                            .accept(generation, |rows| rows.get(index) == Some(&true))
+                            .is_none()
+                        {
+                            return;
+                        }
                         recovery.clear();
                         (Request::Submit(index), "正在复核比赛和上传…")
                     }
                     Command::Jobs => {
-                        has_preview = false;
+                        preview.clear();
                         recovery.clear();
                         (Request::Jobs, "正在读取本地任务…")
                     }
@@ -265,7 +286,9 @@ pub(crate) fn run() -> Result<(), ()> {
                         return;
                     }
                     Command::Recover { id, generation } => {
-                        let Some(action) = recovery.accept(&id, generation) else {
+                        let Some((_, action)) =
+                            recovery.accept(generation, |(current, _)| current == &id)
+                        else {
                             return;
                         };
                         (Request::Execute { id, action }, "正在核对回执与归档…")
@@ -308,34 +331,39 @@ fn shutdown(
     }
 }
 
-#[derive(Default)]
-struct Recovery {
+/// One pointer to the state that was sent to the view. An older click
+/// cannot be reinterpreted against whatever happened to render in the meantime.
+struct Presented<T> {
     epoch: u64,
-    active: Option<(String, Action)>,
+    active: Option<T>,
 }
 
-impl Recovery {
+impl<T> Default for Presented<T> {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            active: None,
+        }
+    }
+}
+
+impl<T> Presented<T> {
     fn clear(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.active = None;
     }
 
-    fn show(&mut self, id: &str, action: Option<Action>) -> u64 {
+    fn show(&mut self, value: Option<T>) -> u64 {
         self.clear();
-        self.active = action.map(|action| (id.into(), action));
+        self.active = value;
         self.epoch
     }
 
-    fn accept(&mut self, id: &str, epoch: u64) -> Option<Action> {
-        if epoch != self.epoch
-            || self
-                .active
-                .as_ref()
-                .is_none_or(|(current, _)| current != id)
-        {
+    fn accept(&mut self, epoch: u64, matches: impl FnOnce(&T) -> bool) -> Option<T> {
+        if epoch != self.epoch || !self.active.as_ref().is_some_and(matches) {
             return None;
         }
-        self.active.take().map(|(_, action)| action)
+        self.active.take()
     }
 }
 
@@ -403,16 +431,34 @@ mod tests {
 
     #[test]
     fn recovering_from_a_stale_job_view_cannot_act_on_the_new_job() {
-        let mut active = Recovery::default();
-        let a = active.show("earlier", Some(Action::Resume));
-        let b = active.show("new", Some(Action::Submit));
-        assert_eq!(active.accept("earlier", a), None);
-        assert_eq!(active.accept("new", a), None);
-        assert_eq!(active.accept("earlier", b), None);
-        assert_eq!(active.accept("new", b), Some(Action::Submit));
-        assert_eq!(active.accept("new", b), None);
-        let c = active.show("new", Some(Action::ArchiveRetry));
+        let mut active = Presented::default();
+        let a = active.show(Some(("earlier", Action::Resume)));
+        let b = active.show(Some(("new", Action::Submit)));
+        assert_eq!(active.accept(a, |(id, _)| *id == "earlier"), None);
+        assert_eq!(active.accept(a, |(id, _)| *id == "new"), None);
+        assert_eq!(active.accept(b, |(id, _)| *id == "earlier"), None);
+        assert_eq!(
+            active.accept(b, |(id, _)| *id == "new"),
+            Some(("new", Action::Submit))
+        );
+        assert_eq!(active.accept(b, |(id, _)| *id == "new"), None);
+        let c = active.show(Some(("new", Action::ArchiveRetry)));
         active.clear();
-        assert_eq!(active.accept("new", c), None);
+        assert_eq!(active.accept(c, |(id, _)| *id == "new"), None);
+    }
+
+    #[test]
+    fn a_click_from_a_replaced_preview_cannot_submit_the_new_preview() {
+        let mut current = Presented::default();
+        let a = current.show(Some(vec![true]));
+        let b = current.show(Some(vec![true, false]));
+        // Row zero is valid in both previews, but the stale click came from A.
+        assert_eq!(current.accept(a, |rows| rows.first() == Some(&true)), None);
+        assert_eq!(current.accept(b, |rows| rows.get(1) == Some(&true)), None);
+        assert_eq!(
+            current.accept(b, |rows| rows.first() == Some(&true)),
+            Some(vec![true, false])
+        );
+        assert_eq!(current.accept(b, |rows| rows.first() == Some(&true)), None);
     }
 }
