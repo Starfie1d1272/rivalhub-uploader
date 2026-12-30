@@ -37,7 +37,7 @@ jobs:
             source_repo="$(cygpath -m "$source_repo")"
           fi
           git init --bare --quiet "$source_repo"
-          rev='563673eb08c91e4c81728e412c52ee99ef8e11a6'
+          rev='245fd7d19102507cedf88183ea1994e9fca2e426'
           GIT_SSH_COMMAND="ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/known_hosts'" \
             git -C "$source_repo" fetch --no-tags ssh://git@ssh.github.com:443/Starfie1d1272/cs2-demo-analysis "+${rev}:refs/heads/pinned"
           test "$(git -C "$source_repo" rev-parse refs/heads/pinned)" = "$rev"

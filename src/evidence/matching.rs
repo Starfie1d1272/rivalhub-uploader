@@ -348,10 +348,10 @@ fn inspect_candidate(demo: &ObservedMap, index: &EventIndex<'_>, map: &WebsiteMa
         let mut seen = BTreeSet::new();
         let mut duplicates = BTreeSet::new();
         for row in &participants {
-            if let Resolution::Matched { user_id, .. } = &row.resolution {
-                if !seen.insert(user_id) {
-                    duplicates.insert(user_id.clone());
-                }
+            if let Resolution::Matched { user_id, .. } = &row.resolution
+                && !seen.insert(user_id)
+            {
+                duplicates.insert(user_id.clone());
             }
         }
         duplicates
