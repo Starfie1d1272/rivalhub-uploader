@@ -26,11 +26,11 @@ impl NativeVault {
     }
 }
 
-pub(super) fn fingerprint(value: &str) -> String {
+pub(super) fn fingerprint(value: impl AsRef<[u8]>) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(value.as_bytes()) {
+    for byte in Sha256::digest(value.as_ref()) {
         write!(digest, "{byte:02x}").expect("writing to a string cannot fail");
     }
     digest

@@ -14,7 +14,7 @@ const ACCESS: &str = "rh_dak_local_synthetic_token";
 const EXPIRES: &str = "2026-12-30T15:00:00.000Z";
 
 #[derive(Default)]
-struct TestVault(RefCell<BTreeMap<(String, u8), String>>);
+pub(super) struct TestVault(RefCell<BTreeMap<(String, u8), String>>);
 impl Vault for TestVault {
     fn read(&self, site: &Site, item: Item) -> Result<Option<String>, AuthError> {
         Ok(self
@@ -37,14 +37,14 @@ impl Vault for TestVault {
     }
 }
 
-struct Request {
-    line: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+pub(super) struct Request {
+    pub(super) line: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) body: Vec<u8>,
 }
-type Respond = fn(&str, Request) -> (u16, &'static str, Value);
+pub(super) type Respond = fn(&str, Request) -> (u16, &'static str, Value);
 
-fn site_server(steps: Vec<Respond>) -> (Site, std::thread::JoinHandle<()>) {
+pub(super) fn site_server(steps: Vec<Respond>) -> (Site, std::thread::JoinHandle<()>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", server.local_addr().unwrap());
     let site = Site::parse(&origin).unwrap();

@@ -1,6 +1,7 @@
 //! Offline website identity boundary. No credentials or network writes.
 mod matching;
 mod request;
+pub(crate) use request::{MAX_EVIDENCE_BYTES, SEMANTIC_PROFILE as V1_SEMANTIC_PROFILE};
 mod v1;
 mod v1_rounds;
 pub use matching::{
@@ -110,7 +111,7 @@ fn valid_steam(s: &str) -> bool {
     s.len() == 17 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn valid_digest(s: &str) -> bool {
+pub(crate) fn valid_digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

@@ -5,7 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const SEMANTIC_PROFILE: &str = "dak-stable/3";
-const MAX_EVIDENCE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_EVIDENCE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RequestError {
