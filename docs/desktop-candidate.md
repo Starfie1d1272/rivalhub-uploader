@@ -61,3 +61,35 @@ Normal preview expiry drops its in-memory analysis and owned temporary archive.
 An abrupt process or power failure can still leave an uncommitted staging
 directory, as with the CLI. It is not eligible for recovery or automatic cleanup;
 proper cross-process orphan cleanup remains a separate G acceptance item.
+
+## Native Windows rendering regression
+
+The 3395843 private Setup installed successfully per-user on Windows (WebView2
+159.0.4402.78 and the native runtime present), but its actual desktop window
+was completely blank. A disposable navigation callback recorded only the
+initial scheme and length: WebView2 NavigateToString reported a data URI
+(6464 characters), not about:blank. The previous allowlist canceled loading
+its own document. The fix permits only about:blank or the exact base64
+encoding of the native-owned embedded HTML, not arbitrary data or remote
+navigation. New windows remain denied.
+
+The corrected Windows portable candidate ZIP (7,166,065 bytes; SHA-256
+5b19803bd750ce9ec5a7faee19b61e232d32ce4c81fa28437630a92ebb8d5ee9)
+was unpacked and its actual desktop exercised. A unique literal-loopback
+synthetic service accepted pairing; the native picker selected the exact
+public Ancient ZIP (SHA-256
+f08227f253fab13466e6f91c83cda5f7578d7313c7936519d6111b6767ae49be).
+The preview showed de_ancient 13:10 and the fixture match. GUI confirmation
+sent one Evidence POST. The first archive PUT deliberately returned HTTP 503.
+The UI showed a waiting archive receipt; its recovery button sent a second
+PUT, receiving a verified current/1 archive receipt for the exact ZIP bytes.
+The CLI reopened the same durable job, reported complete, and a same-map
+prepare returned ALREADY_SYNCED; the service saw no duplicate Evidence POST.
+
+The task synthetic pairings were revoked and forgotten, backend stopped,
+private install uninstalled through its distinct registered identity, and
+the original 1.0.1 registry version, executable and connection-file hashes
+were unchanged. This is native mechanics validation against a synthetic
+service, not new GUI design acceptance or a production/legacy upgrade.
+The old prototype's visual presentation is not approved as the final UI;
+retain the prior Uploader frontend's visual experience in the separate port.

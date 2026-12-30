@@ -1771,6 +1771,7 @@ dependencies = [
 name = "rivalhub-uploader"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cs2-demo-analysis",
  "ctrlc",
  "keyring",
