@@ -14,6 +14,17 @@ const MAP: &str = "10000000-0000-4000-8000-000000000004";
 const IMPORT: &str = "10000000-0000-4000-8000-000000000099";
 const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const BEARER: &str = "local-mutation-synthetic-bearer";
+// Seed a persisted timestamp older than the recovery window, without
+// setting the host clock or depending on filesystem timestamps.
+fn expire_job(root: &std::path::Path, id: &str) {
+    let path = root.join(id).join("state.json");
+    let mut state: crate::job::state::JobState =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(state.unresolved_since_unix.is_some());
+    state.unresolved_since_unix = Some(1);
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
 const FIXTURE_ZIP: &[u8] =
     b"PK\x03\x04only mock bytes; validated ZIP supplied by the durable integration";
 
@@ -114,6 +125,7 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
             d.as_object_mut().unwrap().remove("archivePrecondition");
             (200, "", d)
         },
+        |_, r| (200, "", directory(&r, false, Some(false))),
         |_, r| (200, "", directory(&r, false, Some(false))),
         |_, r| {
             let mut d = directory(&r, false, Some(false));
@@ -251,6 +263,32 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         initial.evidence,
         EvidenceProgress::Observed { .. }
     ));
+    assert!(!initial.needs_reconcile());
+    expire_job(root.path(), &id);
+    let store = JobStore::open(root.path()).unwrap();
+    let (_, expired) = store.status(&id).unwrap();
+    assert!(expired.needs_reconcile());
+    assert_eq!(expired.next_action(), "review");
+    let signal = std::sync::atomic::AtomicBool::new(false);
+    // Same route as a rerun of the source-driven batch row. Reusing this
+    // job does not refresh its age or authorize another PUT.
+    let LivePreparation::Prepared(reused) = store
+        .prepare_authorized(&source(), None, &client, selection(), &signal)
+        .unwrap()
+    else {
+        panic!("same source and target must resolve to the original frozen archive")
+    };
+    assert_eq!(reused.id(), id);
+    assert_eq!(
+        store
+            .execute_authorized(&id, &client, Action::Submit, &signal, |_| panic!(
+                "no write"
+            ))
+            .unwrap()
+            .1,
+        expired
+    );
+
     let blocked = store
         .execute_authorized(
             &id,
@@ -786,7 +824,20 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
             )
         },
         |_, r| (200, "", current(r, false)),
-        |_, r| (200, "", current(r, true)),
+        |_, r| (200, "", pending(r, false)),
+        |_, r| {
+            assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
+            (503, "", json!({}))
+        },
+        |_, r| {
+            let mut changed = pending(r, false);
+            changed["events"][0]["series"][0]["maps"][0]["evidenceRevision"] =
+                json!("f".repeat(64));
+            changed["events"][0]["series"][0]["maps"][0]["target"]["evidenceRevision"] =
+                json!("f".repeat(64));
+            (200, "", changed)
+        },
+        |_, r| (200, "", pending(r, false)),
     ]);
     let client = bound(site.clone());
     let root = test_root();
@@ -910,6 +961,14 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
     std::fs::remove_file(&claim).unwrap();
     CLAIM_PATH.set(claim).unwrap();
     assert_eq!(reopened.status(original.id()).unwrap().1, pending_state);
+    expire_job(root.path(), original.id());
+    let stale = reopened.status(original.id()).unwrap().1;
+    assert!(stale.needs_reconcile());
+    assert_eq!(stale.next_action(), "review");
+    assert_eq!(
+        run(&reopened, original.id(), Action::Submit).unwrap().1,
+        stale
+    );
     let reconciled = run(&reopened, original.id(), Action::Resume).unwrap().1;
     assert!(matches!(
         reconciled.evidence,
@@ -922,9 +981,26 @@ fn cancelled_mutations_reopen_receipts_on_original_job_and_fence_alternate_packa
             .to_string_lossy()
             .ends_with(".claim")
     }));
-    // After release the competing job must read again. The map is now
-    // occupied, so even this explicit attempt cannot reach Evidence POST.
+    // Activate a separate uncertain attempt, then change its revision.
     let after = run(&reopened, alternate.id(), Action::Submit).unwrap().1;
-    assert!(matches!(after.evidence, EvidenceProgress::Review { .. }));
+    assert!(matches!(
+        after.evidence,
+        EvidenceProgress::AwaitingReceipt { attempts: 1, .. }
+    ));
+    expire_job(root.path(), alternate.id());
+    let reopened = JobStore::open(root.path()).unwrap();
+    let changed = run(&reopened, alternate.id(), Action::Resume).unwrap().1;
+    assert!(changed.needs_reconcile());
+    assert!(
+        matches!(changed.evidence, EvidenceProgress::AwaitingReceipt { attempts: 1, last_failure: Some(ref failure) }
+        if failure.code == crate::job::state::FailureCode::CurrentTargetChanged)
+    );
+    // Even when the old revision comes back, no POST follows this GET.
+    let restored = run(&reopened, alternate.id(), Action::Resume).unwrap().1;
+    assert_eq!(restored, changed);
+    assert_eq!(
+        std::fs::read(CLAIM_PATH.get().unwrap()).unwrap(),
+        alternate.id().as_bytes()
+    );
     worker.join().unwrap();
 }

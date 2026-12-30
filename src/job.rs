@@ -312,27 +312,31 @@ impl JobStore {
             write_new(&directory.path().join("request.json"), &r.body)?;
         }
         write_new(&directory.path().join("job.json"), &bytes)?;
-        sync_directory(directory.path())?;
         let final_path = self.root.join(&id);
+        let job = PreparedJob {
+            id,
+            manifest,
+            request,
+            target,
+            archive: final_path.join("map.zip"),
+            validated_archive: None,
+            local_archive: cleanup::LocalArchive::Retained,
+        };
+        if job.manifest.existing_import.is_some() {
+            state::JobState::initialize_archive_only(&job, directory.path())?;
+        }
+        sync_directory(directory.path())?;
         // Valid persisted jobs are nonempty directories. Never replace one.
         // A concurrent identical complete job can be reused after verification.
         if fs::symlink_metadata(&final_path).is_ok() {
-            return self.resume(&id);
+            return self.resume(&job.id);
         }
         match fs::rename(directory.path(), &final_path) {
             Ok(()) => {
                 sync_directory(&self.root)?;
-                Ok(PreparedJob {
-                    id,
-                    manifest,
-                    request,
-                    target,
-                    archive: final_path.join("map.zip"),
-                    validated_archive: None,
-                    local_archive: cleanup::LocalArchive::Retained,
-                })
+                Ok(job)
             }
-            Err(_) if fs::symlink_metadata(&final_path).is_ok() => self.resume(&id),
+            Err(_) if fs::symlink_metadata(&final_path).is_ok() => self.resume(&job.id),
             Err(_) => Err(JobError::Storage),
         }
     }

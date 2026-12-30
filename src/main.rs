@@ -547,6 +547,7 @@ fn job_state_result(
     match result {
         Ok((job, state)) => {
             let manifest = job.manifest();
+            let needs_reconcile = state.needs_reconcile();
             let exit = if live && state.interrupted {
                 130
             } else if live {
@@ -555,6 +556,7 @@ fn job_state_result(
                 0
             };
             let status = match exit {
+                0 if needs_reconcile => "review",
                 0 => "ok",
                 3 => "review",
                 4 => "pending",
@@ -570,6 +572,10 @@ fn job_state_result(
                 "requestBytes":manifest.request_bytes,"idempotencyKey":manifest.idempotency_key,
                 "evidence":state.evidence,"archive":state.archive,"nextAction":state.next_action(),
             });
+            if needs_reconcile {
+                report["code"] = json!("JOB_NEEDS_RECONCILE");
+                report["retryable"] = json!(false);
+            }
             if state.interrupted {
                 report["interrupted"] = json!(true);
             }

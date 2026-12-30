@@ -127,14 +127,7 @@ fn execute(
                 },
                 &CANCELLED,
             ) {
-                Ok(LivePreparation::Prepared(job)) => (
-                    if job.manifest().existing_import.is_some() {
-                        Action::ArchiveRetry
-                    } else {
-                        Action::Submit
-                    },
-                    job.id().to_owned(),
-                ),
+                Ok(LivePreparation::Prepared(job)) => (Action::Submit, job.id().to_owned()),
                 other => return live_preparation_outcome("batch", other),
             }
         }

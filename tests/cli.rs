@@ -138,6 +138,7 @@ fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
         },
         archive: known.clone(),
         interrupted: false,
+        unresolved_since_unix: None,
     };
     let expire = || {
         fs::File::options()
@@ -603,7 +604,38 @@ fn plan_a_real_public_map_against_an_offline_directory() {
     let request: Value =
         serde_json::from_slice(&fs::read(job_path.join("request.json")).unwrap()).unwrap();
     assert_eq!(&request, payload);
-    assert_eq!(fs::read_dir(job_path).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&job_path).unwrap().count(), 3);
+
+    use rivalhub_uploader::job::state::{
+        ArchiveProgress, EvidenceProgress, JobState, STATE_SCHEMA,
+    };
+    let state_path = job_path.join("state.json");
+    let uncertain = serde_json::to_vec(&JobState {
+        schema: STATE_SCHEMA.into(),
+        job_id: id.into(),
+        evidence: EvidenceProgress::AwaitingReceipt {
+            attempts: 1,
+            last_failure: None,
+        },
+        archive: ArchiveProgress::NotStarted,
+        interrupted: false,
+        unresolved_since_unix: Some(1),
+    })
+    .unwrap();
+    fs::write(&state_path, &uncertain).unwrap();
+    let stale_status = cli(
+        &[
+            OsStr::new("status"),
+            OsStr::new(id),
+            OsStr::new("--job-root"),
+            jobs.path().as_os_str(),
+        ],
+        0,
+    );
+    assert_eq!(stale_status["status"], "review");
+    assert_eq!(stale_status["nextAction"], "review");
+    assert_eq!(stale_status["code"], "JOB_NEEDS_RECONCILE");
+    assert_eq!(fs::read(&state_path).unwrap(), uncertain);
 
     // Alter exact source spellings only; retain the same observed enemy kills
     // and source rows. Each raw key must remain distinct despite DAK folding

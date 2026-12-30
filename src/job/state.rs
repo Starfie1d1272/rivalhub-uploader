@@ -20,6 +20,7 @@ use std::{
 pub const STATE_SCHEMA: &str = "rivalhub-uploader-job-state/1";
 pub(super) const MAX_STATE_BYTES: u64 = 32 * 1024;
 const MAX_ATTEMPTS: u8 = 3;
+const UNRESOLVED_REVIEW_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateError {
@@ -149,6 +150,17 @@ impl Failure {
         }
         failure
     }
+    fn is_rejection(&self) -> bool {
+        matches!(
+            self.code,
+            FailureCode::InvalidRequest
+                | FailureCode::ContentConflict
+                | FailureCode::ValidationFailed
+                | FailureCode::EvidenceTooLarge
+                | FailureCode::ArchiveTooLarge
+        )
+    }
+
     fn waits(&self) -> bool {
         self.retry_not_before_unix
             .is_some_and(|deadline| now() < deadline)
@@ -268,6 +280,8 @@ pub struct JobState {
     pub archive: ArchiveProgress,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_since_unix: Option<u64>,
 }
 impl JobState {
     fn new(job: &PreparedJob) -> Self {
@@ -283,8 +297,16 @@ impl JobState {
             },
             archive: ArchiveProgress::NotStarted,
             interrupted: false,
+            unresolved_since_unix: None,
         }
     }
+    pub(super) fn initialize_archive_only(job: &PreparedJob, dir: &Path) -> Result<(), JobError> {
+        let mut state = Self::new(job);
+        state.unresolved_since_unix = Some(now());
+        let bytes = serde_json::to_vec(&state).map_err(|_| JobError::Integrity)?;
+        super::write_new(&dir.join("state.json"), &bytes)
+    }
+
     fn valid_for(&self, job: &PreparedJob) -> bool {
         if self.schema != STATE_SCHEMA || self.job_id != job.id {
             return false;
@@ -337,22 +359,43 @@ impl JobState {
             _ => known.is_some(),
         }
     }
+    pub fn needs_reconcile(&self) -> bool {
+        self.needs_reconcile_at(now())
+    }
+
+    fn needs_reconcile_at(&self, at: u64) -> bool {
+        let unresolved = match &self.evidence {
+            EvidenceProgress::AwaitingReceipt { .. } => true,
+            EvidenceProgress::Received { current, .. }
+            | EvidenceProgress::Observed { current, .. } => match current {
+                CurrentEvidence::Unconfirmed => true,
+                CurrentEvidence::Changed => false,
+                CurrentEvidence::Synced | CurrentEvidence::NeedsAttention => match &self.archive {
+                    ArchiveProgress::Verified { .. } | ArchiveProgress::PresentOnSite => false,
+                    ArchiveProgress::Blocked { failure, .. } => !failure.is_rejection(),
+                    _ => true,
+                },
+            },
+            _ => false,
+        };
+        // A legacy uncertain job without a recorded start or a backward
+        // clock jump cannot establish that the recovery window is still open.
+        unresolved
+            && self.unresolved_since_unix.is_none_or(|since| {
+                since == 0 || at < since || at - since >= UNRESOLVED_REVIEW_SECONDS
+            })
+    }
+
     pub fn execution_exit(&self) -> u8 {
+        if self.needs_reconcile() {
+            return 3;
+        }
         let failure = match (&self.evidence, &self.archive) {
             (EvidenceProgress::Rejected { failure, .. }, _)
             | (_, ArchiveProgress::Blocked { failure, .. }) => Some(failure),
             _ => None,
         };
-        if failure.is_some_and(|failure| {
-            matches!(
-                failure.code,
-                FailureCode::InvalidRequest
-                    | FailureCode::ContentConflict
-                    | FailureCode::ValidationFailed
-                    | FailureCode::EvidenceTooLarge
-                    | FailureCode::ArchiveTooLarge
-            )
-        }) {
+        if failure.is_some_and(Failure::is_rejection) {
             return 5;
         }
         match self.next_action() {
@@ -363,6 +406,9 @@ impl JobState {
     }
 
     pub fn next_action(&self) -> &'static str {
+        if self.needs_reconcile() {
+            return "review";
+        }
         match &self.evidence {
             EvidenceProgress::Prepared => "submit",
             EvidenceProgress::AwaitingReceipt { last_failure, .. }
@@ -669,6 +715,11 @@ impl JobStore {
         {
             return Err(StateError::NoReceipt);
         }
+        let stale = locked.state.needs_reconcile();
+        if stale && action == Action::Submit {
+            // A source-driven batch row is not approval to recover an old job.
+            return Ok(());
+        }
         match (&locked.state.evidence, action) {
             (EvidenceProgress::Prepared, Action::Resume) => return Err(StateError::UseSubmit),
             (
@@ -745,7 +796,8 @@ impl JobStore {
             locked.save()?;
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
-        if stopped() {
+        let stale = locked.state.needs_reconcile();
+        if stopped() || (stale && action == Action::Submit) {
             return Ok(());
         }
         if !matches!(
@@ -825,6 +877,10 @@ impl JobStore {
                 EvidenceProgress::AwaitingReceipt { .. }
             );
             let attempts = attempts + 1;
+            let prior_since = locked.state.unresolved_since_unix;
+            if attempts == 1 {
+                locked.state.unresolved_since_unix = Some(now());
+            }
             let prior = std::mem::replace(
                 &mut locked.state.evidence,
                 EvidenceProgress::AwaitingReceipt {
@@ -835,6 +891,7 @@ impl JobStore {
             locked.save()?;
             if stopped() {
                 locked.state.evidence = prior;
+                locked.state.unresolved_since_unix = prior_since;
                 locked.save()?;
                 return Ok(());
             }
@@ -907,6 +964,10 @@ impl JobStore {
         let Observation::Current(map) = observed else {
             unreachable!()
         };
+        let action = match (archive_only, action) {
+            (true, Action::Submit) => Action::ArchiveRetry,
+            _ => action,
+        };
         let attempts = match &locked.state.archive {
             ArchiveProgress::NotStarted => 0,
             ArchiveProgress::PresentUnknown if action == Action::ArchiveRetry => 0,
@@ -929,7 +990,9 @@ impl JobStore {
             }
             _ => return Ok(()),
         };
-        if archive_only && map.has_archive != Some(false) {
+        // An old upload is never re-sent based on absent/unknown status
+        // fields, nor does website presence stand in for its exact receipt.
+        if (archive_only || stale) && map.has_archive != Some(false) {
             if attempts != 0 {
                 // Presence alone cannot recover an ACK for these exact bytes.
                 locked.state.archive = ArchiveProgress::AwaitingReceipt {
@@ -939,7 +1002,7 @@ impl JobStore {
                 locked.save()?;
                 return Ok(());
             }
-            locked.state.archive = if map.has_archive == Some(true) {
+            locked.state.archive = if !stale && map.has_archive == Some(true) {
                 // Presence is not an acknowledgement of these exact bytes.
                 ArchiveProgress::PresentOnSite
             } else {
@@ -974,9 +1037,18 @@ impl JobStore {
         if !map.archive_precondition_supported
             || !crate::evidence::valid_digest(&locked.job.manifest.evidence_revision)
         {
-            locked.state.archive = ArchiveProgress::Blocked {
-                attempts,
-                failure: Failure::local(FailureCode::ArchivePreconditionUnsupported),
+            let failure = Failure::local(FailureCode::ArchivePreconditionUnsupported);
+            locked.state.archive = if stale
+                && matches!(
+                    locked.state.archive,
+                    ArchiveProgress::AwaitingReceipt { .. }
+                ) {
+                ArchiveProgress::AwaitingReceipt {
+                    attempts,
+                    last_failure: Some(failure),
+                }
+            } else {
+                ArchiveProgress::Blocked { attempts, failure }
             };
             locked.save()?;
             return Ok(());
@@ -1209,6 +1281,22 @@ mod tests {
             attempts: 1,
             last_failure: None,
         };
+        // Original schema without a reliable clock is still recoverable by
+        // explicit review. A newly recorded attempt has a precise deadline.
+        assert!(locked.state.needs_reconcile());
+        let since = now();
+        locked.state.unresolved_since_unix = Some(since);
+        assert!(
+            !locked
+                .state
+                .needs_reconcile_at(since + UNRESOLVED_REVIEW_SECONDS - 1)
+        );
+        assert!(
+            locked
+                .state
+                .needs_reconcile_at(since + UNRESOLVED_REVIEW_SECONDS)
+        );
+        assert!(locked.state.needs_reconcile_at(since - 1));
         locked.save().unwrap();
         drop(locked);
 
