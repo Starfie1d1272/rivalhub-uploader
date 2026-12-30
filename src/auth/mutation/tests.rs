@@ -1179,7 +1179,9 @@ fn desktop_preview_freezes_the_same_job_as_the_cli_after_explicit_choice() {
     );
     let stage = fs::read_dir(temporary.path())
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
         .find(|name| name.starts_with(".pending-"))
         .expect("preview has staged its private ZIP copy");
     assert_eq!(

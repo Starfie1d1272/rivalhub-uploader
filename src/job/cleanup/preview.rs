@@ -11,7 +11,9 @@ use std::{
 
 pub const SCHEMA: &str = "rivalhub-uploader-preview-cleanup/1";
 pub const RETENTION_SECONDS: u64 = PREVIEW_LIFETIME.as_secs();
-const LEASE: &str = "preview-owner.json";
+fn lease_name(id: &str) -> String {
+    format!("{id}.preview-owner.json")
+}
 const ZIP: &str = "map.zip";
 const MAX_MARKER: u64 = 512;
 
@@ -136,7 +138,7 @@ pub(in crate::job) fn mark(path: &Path) -> Option<File> {
     let dir = OwnedDirectory::open(root, id).ok()?;
     let zip = dir.file(ZIP).ok()??;
     let owner = owner(&dir, id, &zip).ok()?;
-    let mut lease = create_lease(&dir).ok()?;
+    let mut lease = create_lease(&dir, id).ok()?;
     // No cleanup reader can treat a newly created but not-yet-locked file as
     // ownership evidence: the marker is only written while this lock is held.
     lease.try_lock().ok()?;
@@ -148,11 +150,11 @@ pub(in crate::job) fn mark(path: &Path) -> Option<File> {
 }
 
 #[cfg(unix)]
-fn create_lease(dir: &OwnedDirectory) -> io::Result<File> {
+fn create_lease(dir: &OwnedDirectory, id: &str) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     openat(
-        &dir.job,
-        LEASE,
+        &dir.root,
+        lease_name(id).as_str(),
         OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
@@ -161,8 +163,12 @@ fn create_lease(dir: &OwnedDirectory) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn create_lease(dir: &OwnedDirectory) -> io::Result<File> {
-    let path = dir.path.join(LEASE);
+fn create_lease(dir: &OwnedDirectory, id: &str) -> io::Result<File> {
+    let path = dir
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("no parent"))?
+        .join(lease_name(id));
     let lease = File::options()
         .read(true)
         .write(true)
@@ -200,7 +206,7 @@ fn open_entry(dir: &OwnedDirectory, name: &str, write: bool) -> io::Result<File>
         .write(write)
         // The producer's lease handle must be allowed to coexist so that the
         // real OS lock, rather than a path or inferred PID, acts as the guard.
-        .share_mode(if name == LEASE || !write {
+        .share_mode(if !write {
             FILE_SHARE_READ | FILE_SHARE_WRITE
         } else {
             0
@@ -213,10 +219,62 @@ fn open_entry(dir: &OwnedDirectory, name: &str, write: bool) -> io::Result<File>
     Ok(file)
 }
 
+fn open_lease(root: &Path, id: &str) -> io::Result<File> {
+    let path = root.join(lease_name(id));
+    let mut options = File::options();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    let file = options.open(&path)?;
+    #[cfg(windows)]
+    if !super::handle_at(&file, &path) {
+        return Err(io::Error::other("staging lease changed"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn reopen_lease(dir: &OwnedDirectory, id: &str) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        &dir.root,
+        lease_name(id).as_str(),
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn reopen_lease(dir: &OwnedDirectory, id: &str) -> io::Result<File> {
+    open_lease(
+        dir.path
+            .parent()
+            .ok_or_else(|| io::Error::other("no parent"))?,
+        id,
+    )
+}
+
 fn preview_inventory(path: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(path)? {
         let name = entry?.file_name();
-        if name != LEASE && name != ZIP {
+        if name != ZIP {
             return Ok(false);
         }
     }
@@ -234,19 +292,29 @@ impl JobStore {
         apply: bool,
         now: SystemTime,
     ) -> Result<CleanupReport, StateError> {
+        self.cleanup_preview_with(id, apply, now, || {})
+    }
+
+    fn cleanup_preview_with(
+        &self,
+        id: &str,
+        apply: bool,
+        now: SystemTime,
+        after_lease_open: impl FnOnce(),
+    ) -> Result<CleanupReport, StateError> {
         if !valid_id(id) {
             return Err(crate::job::JobError::InvalidId.into());
         }
         let preserved = || CleanupReport::new(Disposition::Preserved, 0);
-        let Ok(dir) = OwnedDirectory::open(&self.root, id) else {
-            return Ok(preserved());
-        };
-        let Ok(lease) = open_entry(&dir, LEASE, true) else {
+        // Sidecar is outside the stage. Do not open or pin the stage until
+        // the lease is ours: a concurrent confirmation must be able to rename.
+        let Ok(lease) = open_lease(&self.root, id) else {
             return Ok(preserved());
         };
         let Ok(lease_id) = identity(&lease, false) else {
             return Ok(preserved());
         };
+        after_lease_open();
         match lease.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -264,6 +332,9 @@ impl JobStore {
         if !preview_inventory(&path).unwrap_or(false) {
             return Ok(preserved());
         }
+        let Ok(dir) = OwnedDirectory::open(&self.root, id) else {
+            return Ok(preserved());
+        };
         let Ok(zip) = open_entry(&dir, ZIP, apply) else {
             return Ok(preserved());
         };
@@ -276,7 +347,7 @@ impl JobStore {
         // replacement. An arbitrary writer as the same user can forge
         // ownership evidence; the private store is not a sandbox against it.
         dir.check_location(&self.root, id)?;
-        if !open_entry(&dir, LEASE, false)
+        if !reopen_lease(&dir, id)
             .and_then(|current| identity(&current, false))
             .is_ok_and(|current| current == lease_id)
             || !preview_inventory(&path).unwrap_or(false)
@@ -345,6 +416,57 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn open_cleanup_sidecar_cannot_block_confirmation_rename() {
+        use std::sync::mpsc::sync_channel;
+
+        let temp = crate::job::tests::test_root();
+        let store = JobStore::open(temp.path()).unwrap();
+        let pending = store.root.join(ID);
+        let published = store.root.join("a".repeat(64));
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join(ZIP), BYTES).unwrap();
+        let lease = mark(&pending).unwrap();
+        let expired = SystemTime::now() + PREVIEW_LIFETIME + Duration::from_secs(1);
+        let (ready_tx, ready_rx) = sync_channel(0);
+        let (finish_tx, finish_rx) = sync_channel(0);
+        thread::scope(|scope| {
+            let store = &store;
+            let cleanup = scope.spawn(move || {
+                store.cleanup_preview_with(ID, true, expired, || {
+                    ready_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                })
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Cleaner already has a real read/write OS handle open but no
+            // staging handles. Confirm must publish while that handle lives,
+            // keeping the owner lease for the whole same-volume rename.
+            let result = fs::write(pending.join("request.json"), b"confirmed request")
+                .and_then(|_| fs::write(pending.join("job.json"), b"confirmed job"))
+                .and_then(|_| fs::rename(&pending, &published));
+            finish_tx.send(()).unwrap();
+            assert_eq!(
+                cleanup.join().unwrap().unwrap().disposition,
+                Disposition::Active
+            );
+            result.unwrap();
+        });
+        drop(lease);
+        assert_eq!(fs::read(published.join(ZIP)).unwrap(), BYTES);
+        assert_eq!(
+            fs::read(published.join("request.json")).unwrap(),
+            b"confirmed request"
+        );
+        assert_eq!(
+            store
+                .cleanup_preview_at(ID, true, expired)
+                .unwrap()
+                .disposition,
+            Disposition::Preserved
+        );
     }
 
     #[test]
@@ -438,13 +560,11 @@ mod tests {
         let moved = store.root.join("moved-stage");
         fs::rename(&pending, &moved).unwrap();
         fs::create_dir(&pending).unwrap();
-        fs::copy(moved.join(LEASE), pending.join(LEASE)).unwrap();
         fs::write(&zip, BYTES).unwrap();
         assert_eq!(inspect(true, expired).disposition, Disposition::Preserved);
         assert_eq!(fs::read(&zip).unwrap(), BYTES);
         assert_eq!(fs::read(moved.join(ZIP)).unwrap(), BYTES);
         fs::remove_file(&zip).unwrap();
-        fs::remove_file(pending.join(LEASE)).unwrap();
         fs::remove_dir(&pending).unwrap();
 
         #[cfg(unix)]
@@ -460,7 +580,7 @@ mod tests {
         assert_eq!(report.disposition, Disposition::Reclaimed);
         assert_eq!(report.reclaimed_bytes, BYTES.len() as u64);
         assert_eq!(fs::metadata(&zip).unwrap().len(), 0);
-        assert!(pending.join(LEASE).exists());
+        assert!(store.root.join(lease_name(ID)).exists());
         assert_eq!(inspect(true, SystemTime::now()).reclaimed_bytes, 0);
         assert_eq!(fs::read(&source).unwrap(), BYTES);
     }

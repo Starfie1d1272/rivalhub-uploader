@@ -114,8 +114,10 @@ rivalhub-uploader cleanup-preview .pending-ID --job-root JOBS --apply --json
 
 把 `.pending-ID` 换成 JOBS 内要检查的完整目录名。命令只检查这一份，应用时
 重新核对。桌面分析结束且导出进程已退出后，应用才记录私有目录和 ZIP 的文件
-身份。ZIP 和记录至少 10 分钟未写入、系统租约已释放时，才允许回收 ZIP 的内容。
-保留最小所有权记录和空 ZIP，重复执行不会再次计入回收字节。报告区分
+身份。所有权记录和系统租约使用暂存目录旁的 `.pending-ID.preview-owner.json`
+小文件，不占用正在确认的目录句柄。ZIP 和记录至少 10 分钟未写入、系统租约
+已释放时，才允许回收 ZIP 的内容。保留最小所有权记录和空 ZIP，重复执行
+不会再次计入回收字节；正常确认或取消也保留这份非敏感的小记录。报告区分
 `active`、`within_retention`、`eligible`、`reclaimed` 和 `preserved`。
 
 未标记的旧目录、导出或分析中断而尚未建立所有权的目录、命令行准备和已有

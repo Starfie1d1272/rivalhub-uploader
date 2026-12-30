@@ -138,7 +138,7 @@ pub struct JobStore {
 }
 
 pub struct PreparedMap {
-    // Released before the normal TempDir destructor on cancel/expiry.
+    // Sidecar lease lives outside the directory so it does not block rename.
     preview_lease: Option<File>,
     directory: tempfile::TempDir,
     session: AnalysisSession,
@@ -328,9 +328,9 @@ impl JobStore {
             write_new(&directory.path().join("request.json"), &r.body)?;
         }
         write_new(&directory.path().join("job.json"), &bytes)?;
-        // From here on staging is never preview-cleanup eligible, even if
-        // publication is interrupted. Close the lease before Windows rename.
-        drop(preview_lease);
+        // Keep the external lease through the final rename; cleanup must not
+        // acquire directory handles while this publication is active.
+        let _preview_lease = preview_lease;
         let final_path = self.root.join(&id);
         let job = PreparedJob {
             id,
