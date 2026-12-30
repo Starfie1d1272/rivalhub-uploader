@@ -1,11 +1,14 @@
 //! Offline website identity boundary. No credentials or network writes.
 mod matching;
 mod request;
+mod v1;
+mod v1_rounds;
 pub use matching::{
     Candidate, Direction, Disposition, ObservedMap, Participant, Plan, Resolution, Selection, plan,
 };
 pub use request::{PreparedRequest, RequestError, prepare_request};
 use serde::{Deserialize, Serialize};
+pub use v1::{MaterializeError, materialize_file, materialize_session};
 
 pub const DIRECTORY_SCHEMA: &str = "rivalhub-dak-events/1";
 pub const EVIDENCE_SCHEMA: &str = "rivalhub-demo-evidence/1";

@@ -9,9 +9,10 @@ publish = false
 resolver = "3"
 
 [dependencies]
-cs2-demo-analysis = { git = "https://github.com/Starfie1d1272/cs2-demo-analysis", rev = "563673eb08c91e4c81728e412c52ee99ef8e11a6", features = ["reader"] }
+cs2-demo-analysis = { git = "https://github.com/Starfie1d1272/cs2-demo-analysis", rev = "245fd7d19102507cedf88183ea1994e9fca2e426", features = ["reader"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.11"
 ryu-js = "1.0"
 tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }

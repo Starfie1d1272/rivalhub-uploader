@@ -5,6 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const SEMANTIC_PROFILE: &str = "dak-stable/3";
+const MAX_EVIDENCE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RequestError {
@@ -12,6 +13,7 @@ pub enum RequestError {
     TargetMismatch,
     UnsafeNumber,
     Encoding,
+    BodyTooLarge,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +43,9 @@ pub fn prepare_request(target: &Target, evidence: &Value) -> Result<PreparedRequ
     }
     let mut body = String::new();
     write_value(evidence, &mut body)?;
+    if body.len() > MAX_EVIDENCE_BYTES {
+        return Err(RequestError::BodyTooLarge);
+    }
     let body = body.into_bytes();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest: String = Sha256::digest(&body)

@@ -190,4 +190,54 @@ fn plan_a_real_public_map_against_an_offline_directory() {
     ]
     .concat();
     assert_eq!(cli(&stale, 3)["report"]["disposition"], "stale_revision");
+
+    let mut prepared = stale;
+    prepared[0] = OsStr::new("evidence");
+    assert_eq!(cli(&prepared, 3)["code"], "TARGET_NEEDS_REVIEW");
+    *prepared.last_mut().unwrap() = OsStr::new("fixture-revision-1");
+    let evidence = cli(&prepared, 0);
+    let again = cli(&prepared, 0);
+    assert_eq!(evidence["requestDigest"], again["requestDigest"]);
+    assert_eq!(
+        evidence["idempotencyKey"],
+        format!(
+            "dak:{map_id}:{}",
+            evidence["requestDigest"].as_str().unwrap()
+        )
+    );
+    let payload = &evidence["payload"];
+    assert_eq!(
+        payload["contract"]["contractVersion"],
+        "rivalhub-demo-evidence/1"
+    );
+    assert_eq!(payload["source"]["generatedAt"], "2026-06-20T13:56:34.191Z");
+    assert_eq!(payload["source"]["exporterVersion"], "cs2df/3.0.4");
+    assert_eq!(payload["source"]["parserVersion"], "demoparser2/0.41.3");
+    assert_eq!(
+        payload["sourceFacts"]["rounds"].as_array().unwrap().len(),
+        23
+    );
+    assert_eq!(
+        payload["semanticFacts"]["playerRounds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        230
+    );
+    assert_eq!(payload["summaries"]["teamMaps"][0]["roundWins"], score_b);
+    assert_eq!(payload["summaries"]["teamMaps"][1]["roundWins"], score_a);
+    assert_eq!(
+        payload["participants"][0]["observedTeamKey"],
+        if facts["players"][0]["team"] == "teamA" {
+            "teamB"
+        } else {
+            "teamA"
+        }
+    );
+
+    // The external validator consumes the same CLI result during integration
+    // qualification, with fixtures stored only in a task-local directory.
+    if let Some(path) = std::env::var_os("UPLOADER_V1_RESULT") {
+        fs::write(path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    }
 }

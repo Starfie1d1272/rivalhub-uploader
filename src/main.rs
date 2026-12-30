@@ -2,8 +2,8 @@ mod contract;
 
 use contract::{Problem, emit};
 use rivalhub_uploader::evidence::{
-    DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, PlanInputError, Selection,
-    plan_file,
+    DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, MaterializeError,
+    PlanInputError, Selection, materialize_file, plan_file,
 };
 use rivalhub_uploader::{
     ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, AnalysisSession, Request, SEMANTIC_PROFILE,
@@ -30,6 +30,8 @@ Usage: rivalhub-uploader <command>
   exporter <cs2df> [--json]               Verify an official CS2DF 6.2.0 binary.
   analyze <file.dem> --exporter <cs2df> [--json]
                                            Export once and analyze offline.
+  evidence <file.zip> --directory <catalog.json> --map-id ID --revision REV [--json]
+                                            Materialize a new Evidence V1 request offline.
 
 Every command except --help writes one JSON object to stdout.
 ";
@@ -125,6 +127,42 @@ fn plan_command(path: &Path, directory: &Path, fixed: Option<Selection<'_>>) -> 
     }
 }
 
+fn evidence_command(path: &Path, directory: &Path, fixed: Selection<'_>) -> ExitCode {
+    match materialize_file(path, directory, fixed) {
+        Ok(request) => {
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+                return emit(
+                    json!({ "command": "evidence", "status": "error",
+                    "code": "REQUEST_ENCODING_FAILED" }),
+                    6,
+                );
+            };
+            emit(
+                json!({
+                    "command": "evidence", "status": "ok",
+                    "requestDigest": request.digest, "idempotencyKey": request.idempotency_key,
+                    "payload": payload,
+                }),
+                0,
+            )
+        }
+        Err(error) => {
+            let (exit, next_action) = match error {
+                MaterializeError::InputUnavailable => {
+                    (2, "Check the local ZIP and directory paths.")
+                }
+                MaterializeError::TargetNeedsReview => (3, "Recheck the candidate using plan."),
+                _ => (3, "Verify the source through analyze before retrying."),
+            };
+            emit(
+                json!({ "command": "evidence", "status": "blocked", "code": error,
+                "retryable": false, "nextAction": next_action }),
+                exit,
+            )
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Interpret command syntax as text; pass original OS-native paths through.
@@ -151,7 +189,7 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence"],
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
@@ -193,27 +231,39 @@ fn main() -> ExitCode {
         (Some("plan"), [path, flag, snapshot]) if flag == "--directory" => {
             plan_command(Path::new(path), Path::new(snapshot), None)
         }
-        (Some("plan"), [path, flag, snapshot, id_flag, id, rev_flag, rev])
-            if flag == "--directory" && id_flag == "--map-id" && rev_flag == "--revision" =>
-        {
+        (
+            Some(command @ ("plan" | "evidence")),
+            [path, flag, snapshot, id_flag, id, rev_flag, rev],
+        ) if flag == "--directory" && id_flag == "--map-id" && rev_flag == "--revision" => {
             match (id.to_str(), rev.to_str()) {
                 (Some(match_map_id), Some(revision))
                     if !match_map_id.is_empty() && !revision.is_empty() =>
                 {
-                    plan_command(
-                        Path::new(path),
-                        Path::new(snapshot),
-                        Some(Selection {
-                            match_map_id,
-                            revision,
-                        }),
-                    )
+                    let fixed = Selection {
+                        match_map_id,
+                        revision,
+                    };
+                    if command == "evidence" {
+                        evidence_command(Path::new(path), Path::new(snapshot), fixed)
+                    } else {
+                        plan_command(Path::new(path), Path::new(snapshot), Some(fixed))
+                    }
                 }
-                _ => emit(Problem::argument("plan"), 2),
+                _ => emit(
+                    Problem::argument(if command == "evidence" {
+                        "evidence"
+                    } else {
+                        "plan"
+                    }),
+                    2,
+                ),
             }
         }
         (
-            Some(command @ ("analyze" | "inspect" | "plan" | "schema" | "version" | "exporter")),
+            Some(
+                command @ ("analyze" | "inspect" | "plan" | "evidence" | "schema" | "version"
+                | "exporter"),
+            ),
             _,
         ) => {
             // Only a fixed command name is emitted, never supplied paths or arguments.
@@ -223,6 +273,7 @@ fn main() -> ExitCode {
                 "schema" => "schema",
                 "plan" => "plan",
                 "exporter" => "exporter",
+                "evidence" => "evidence",
                 _ => "version",
             };
             emit(Problem::argument(known), 2)
