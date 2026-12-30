@@ -292,6 +292,8 @@ fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
         .unwrap();
     lock.try_lock().unwrap();
     assert_eq!(call("cleanup", true, 4)["code"], "JOB_BUSY");
+    // Explicitly unlock: another test can fork while this fd is open on Unix.
+    lock.unlock().unwrap();
     drop(lock);
 
     // A different job's operation on this origin/map shares this lock.
@@ -309,6 +311,7 @@ fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
     assert_eq!(call("cleanup", true, 4)["code"], "JOB_BUSY");
     assert!(!intent_path.exists());
     assert_eq!(fs::read(&zip).unwrap(), owned);
+    map_lock.unlock().unwrap();
     drop(map_lock);
 
     let alternate = vec![b'!'; owned.len()];
