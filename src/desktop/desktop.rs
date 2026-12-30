@@ -31,6 +31,9 @@ enum Command {
     PairPoll,
     Cancel,
     Submit { index: usize, generation: u64 },
+    Skip { generation: u64 },
+    InspectBatch { id: String, generation: u64 },
+    RetryBatch { id: String, generation: u64 },
     Jobs,
     Inspect { index: usize },
     ClearJob,
@@ -77,9 +80,9 @@ pub(crate) fn run() -> Result<(), ()> {
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("RivalHub · Demo 上传")
-        .with_inner_size(LogicalSize::new(780, 660))
-        .with_min_inner_size(LogicalSize::new(520, 480))
+        .with_title("RivalHub Demo Uploader")
+        .with_inner_size(LogicalSize::new(1080, 800))
+        .with_min_inner_size(LogicalSize::new(820, 640))
         .build(&event_loop)
         .map_err(|_| ())?;
     let proxy = event_loop.create_proxy();
@@ -178,6 +181,16 @@ pub(crate) fn run() -> Result<(), ()> {
                 }
                 match &mut view {
                     View::Pair { .. } => approval = authorize_url,
+                    View::Batch {
+                        busy: batch_busy,
+                        active,
+                        ..
+                    } => {
+                        busy = *batch_busy;
+                        if active.is_none() {
+                            preview.clear();
+                        }
+                    }
                     View::Jobs { rows } => jobs = rows.iter().map(|row| row.0.clone()).collect(),
                     View::Job {
                         id,
@@ -189,10 +202,16 @@ pub(crate) fn run() -> Result<(), ()> {
                             recovery.show(action(next).map(|action| (id.clone(), action)));
                     }
                     View::Preview {
-                        generation, rows, ..
+                        generation,
+                        row_id,
+                        rows,
+                        ..
                     } => {
-                        *generation = preview
-                            .show(Some(rows.iter().map(|row| row.enabled).collect::<Vec<_>>()));
+                        *generation = preview.show(Some((
+                            row_id.clone(),
+                            *generation,
+                            rows.iter().map(|row| row.enabled).collect::<Vec<_>>(),
+                        )));
                     }
                     View::PreviewExpired => preview.clear(),
                     View::Note { .. } => {
@@ -203,7 +222,7 @@ pub(crate) fn run() -> Result<(), ()> {
                 if done {
                     busy = false;
                 }
-                if !done && busy {
+                if !done && busy && !matches!(view, View::Batch { .. }) {
                     return;
                 }
                 if let Ok(data) = serde_json::to_value(view) {
@@ -257,31 +276,63 @@ pub(crate) fn run() -> Result<(), ()> {
                         (Request::PairPoll, "正在确认授权…")
                     }
                     Command::Pick => {
-                        let Some(path) = rfd::FileDialog::new()
+                        let Some(paths) = rfd::FileDialog::new()
                             .set_parent(&window)
                             .add_filter("CS2 Demo", &["dem", "zip"])
-                            .pick_file()
+                            .pick_files()
                         else {
                             return;
                         };
-                        preview.clear();
                         recovery.clear();
                         send_json("clearJob", serde_json::Value::Null);
-                        send_json("clearPreview", serde_json::Value::Null);
-                        (Request::Preview(path), "正在读取文件和匹配比赛…")
+                        (Request::Pick(paths), "正在读取文件与匹配比赛。")
                     }
                     Command::Submit { index, generation } => {
-                        if preview
-                            .accept(generation, |rows| rows.get(index) == Some(&true))
-                            .is_none()
-                        {
+                        let Some((row, generation, _)) = preview
+                            .accept(generation, |(_, _, rows)| rows.get(index) == Some(&true))
+                        else {
                             return;
-                        }
+                        };
                         recovery.clear();
-                        (Request::Submit(index), "正在复核比赛和上传…")
+                        (
+                            Request::Submit {
+                                index,
+                                row,
+                                generation,
+                            },
+                            "正在复核比赛与上传。",
+                        )
+                    }
+                    Command::Skip { generation } => {
+                        let Some((row, generation, _)) = preview.accept(generation, |_| true)
+                        else {
+                            return;
+                        };
+                        (Request::Skip { row, generation }, "正在处理下一项。")
+                    }
+                    Command::InspectBatch { id, generation } => {
+                        recovery.clear();
+                        (
+                            Request::InspectBatch {
+                                row: id,
+                                generation,
+                            },
+                            "正在核对本地作业。",
+                        )
+                    }
+                    Command::RetryBatch { id, generation } => (
+                        Request::RetryBatch {
+                            row: id,
+                            generation,
+                        },
+                        "正在重新核对文件。",
+                    ),
+                    Command::Cancel => {
+                        preview.clear();
+                        send_json("clearPreview", serde_json::Value::Null);
+                        (Request::CancelBatch, "正在取消队列。")
                     }
                     Command::Jobs => {
-                        preview.clear();
                         recovery.clear();
                         (Request::Jobs, "正在读取本地任务…")
                     }
@@ -305,11 +356,14 @@ pub(crate) fn run() -> Result<(), ()> {
                         };
                         (Request::Execute { id, action }, "正在核对回执与归档…")
                     }
-                    _ => return,
                 };
                 let cancellable = matches!(
                     request,
-                    Request::Preview(_) | Request::Submit(_) | Request::Execute { .. }
+                    Request::Pick(_)
+                        | Request::Submit { .. }
+                        | Request::Skip { .. }
+                        | Request::RetryBatch { .. }
+                        | Request::Execute { .. }
                 );
                 cancel.store(false, Ordering::Relaxed);
                 if sender.as_ref().is_some_and(|s| s.try_send(request).is_ok()) {
