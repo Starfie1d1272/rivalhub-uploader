@@ -8,3 +8,5 @@ pub use cs2_demo_analysis::{
     ANALYSIS_VERSION, AnalysisResult, AnalysisSession, RESULT_SCHEMA as ANALYSIS_SCHEMA,
     SEMANTIC_PROFILE, input::Request, quality::Severity, reader::Inspection,
 };
+
+pub mod exporter;
