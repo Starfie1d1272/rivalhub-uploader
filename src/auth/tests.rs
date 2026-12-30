@@ -301,9 +301,12 @@ fn loopback_flow_with_real_windows_credential_manager() {
     };
     let intent = run(&["pair", "start"], 3);
     assert_eq!(intent["pairing"]["pairingId"], INTENT_ID, "{intent}");
+    assert_eq!(vault::windows_persist(&site, Item::Pending), Some(2));
     assert_eq!(run(&["pair", "poll"], 3)["pairing"]["state"], "pending");
     let authorization = run(&["pair", "poll"], 0);
     assert_eq!(authorization["pairing"]["activePairingId"], ACTIVE_ID);
+    assert_eq!(vault::windows_persist(&site, Item::Active), Some(2));
+    assert_eq!(vault::windows_persist(&site, Item::Identity), Some(2));
     assert_eq!(
         run(&["targets"], 0)["contractVersion"],
         crate::evidence::DIRECTORY_SCHEMA

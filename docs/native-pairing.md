@@ -30,7 +30,8 @@ the device through its normal settings. `pair forget-local` just removes
 this origin's local entries; it does not revoke anything on the website.
 
 The active bearer keeps the legacy Credential Manager / Keychain item name
-and value. Intent and active pairing metadata use separate native items.
+and value. Windows writes retain LOCAL_MACHINE persistence, so credentials do not roam.
+Intent and active pairing metadata use separate native items.
 A credential changed by an older uploader cannot inherit the previous
 pairing ID: metadata must match the current token fingerprint. The app
 serializes local pairing mutations across processes. No account token is
@@ -42,3 +43,6 @@ Native validation uses a loopback HTTP service and synthetic credentials,
 never a production site. The Windows-only opt-in test runs the built CLI and
 reads back/cleans up actual Credential Manager entries scoped to an ephemeral
 port. This slice does not submit Evidence or upload archives.
+
+A separate native Apple Silicon qualification used the same isolated five-request
+flow with a real unlocked Keychain and verified all synthetic items were removed.
