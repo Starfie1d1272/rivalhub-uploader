@@ -1,4 +1,5 @@
 //! Local, immutable prepared jobs. No credentials or network writes.
+pub mod state;
 use crate::{
     AnalysisResult, AnalysisSession, Request,
     analysis::read_file_bounded,
@@ -85,6 +86,7 @@ pub struct PreparedJob {
     // Keep validated bytes separate from even the public manifest view.
     request: PreparedRequest,
     archive: PathBuf,
+    validated_archive: Option<Vec<u8>>,
 }
 
 impl PreparedJob {
@@ -291,6 +293,7 @@ impl JobStore {
                     manifest,
                     request,
                     archive: final_path.join("map.zip"),
+                    validated_archive: None,
                 })
             }
             Err(_) if fs::symlink_metadata(&final_path).is_ok() => self.resume(&id),
@@ -299,19 +302,24 @@ impl JobStore {
     }
 
     pub fn resume_for(&self, id: &str, binding: &JobBinding) -> Result<PreparedJob, JobError> {
-        self.resume_checked(id, Some(binding))
+        self.resume_checked(id, Some(binding), false)
     }
 
     /// Reopen without exporter, DAK reanalysis, credentials or website writes.
     /// Does not promote or delete interrupted staging directories.
     pub fn resume(&self, id: &str) -> Result<PreparedJob, JobError> {
-        self.resume_checked(id, None)
+        self.resume_checked(id, None, false)
+    }
+
+    fn resume_for_mutation(&self, id: &str, binding: &JobBinding) -> Result<PreparedJob, JobError> {
+        self.resume_checked(id, Some(binding), true)
     }
 
     fn resume_checked(
         &self,
         id: &str,
         expected: Option<&JobBinding>,
+        retain_archive: bool,
     ) -> Result<PreparedJob, JobError> {
         if !valid_digest(id) {
             return Err(JobError::InvalidId);
@@ -389,6 +397,13 @@ impl JobStore {
             manifest,
             request: canonical,
             archive,
+            validated_archive: if retain_archive
+                && archive_bytes.len() <= crate::auth::MAX_ARCHIVE_BYTES
+            {
+                Some(archive_bytes)
+            } else {
+                None
+            },
         })
     }
 }
@@ -552,7 +567,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn test_root() -> tempfile::TempDir {
+    pub(super) fn test_root() -> tempfile::TempDir {
         #[cfg(windows)]
         return tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
         #[cfg(not(windows))]
@@ -561,14 +576,14 @@ mod tests {
             .tempdir()
             .unwrap()
     }
-    fn binding() -> JobBinding {
+    pub(super) fn binding() -> JobBinding {
         JobBinding {
             site_origin: "https://example.invalid".into(),
             pairing_id: "11111111-1111-4111-8111-111111111111".into(),
         }
     }
 
-    fn catalog_for(map: &PreparedMap) -> (Directory, Target) {
+    pub(super) fn catalog_for(map: &PreparedMap) -> (Directory, Target) {
         let AnalysisResult::Ok { facts, .. } = map.session().result() else {
             panic!("expected full map")
         };

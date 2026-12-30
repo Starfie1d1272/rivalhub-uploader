@@ -6,7 +6,10 @@ use rivalhub_uploader::evidence::{
     DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, MaterializeError,
     PlanInputError, Selection, materialize_file, plan_file,
 };
-use rivalhub_uploader::job::{self, JobBinding, JobStore, PreparedJob};
+use rivalhub_uploader::job::{
+    self, JobBinding, JobStore, PreparedJob,
+    state::{Action, JobState, StateError},
+};
 use rivalhub_uploader::{
     ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, AnalysisSession, Request, SEMANTIC_PROFILE,
     Severity, analyze,
@@ -39,6 +42,12 @@ Usage: rivalhub-uploader <command>
                                             Freeze a local job (no website writes).
   status <job-id> --job-root DIR [--json]     Verify the prepared job.
   resume <job-id> --job-root DIR [--json]     Reopen the exact frozen job offline.
+  submit <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
+                                            Submit the frozen job to the isolated site.
+  resume <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
+                                            Reconcile an attempted isolated submission.
+  archive retry <job-id> --job-root DIR --site LOOPBACK --isolated [--json]
+                                            Recheck and retry only the original archive.
 
   pair start|poll|revoke|forget-local --site <origin> [--json]
                                            Manage the local credential and authorization intent.
@@ -177,6 +186,9 @@ fn evidence_command(path: &Path, directory: &Path, fixed: Selection<'_>) -> Exit
 fn auth_problem(command: &'static str, error: AuthError) -> ExitCode {
     let next_action = match error {
         AuthError::InvalidSite => "Use an HTTPS site origin or a loopback development server.",
+        AuthError::MutationRequiresLoopback => {
+            "Use the isolated loopback site; production submission is not enabled."
+        }
         AuthError::NoPairingIntent => "Run pair start for this site.",
         AuthError::NoCredential | AuthError::Http { status: 401, .. } => {
             "Authorize this origin with pair start and pair poll."
@@ -190,7 +202,10 @@ fn auth_problem(command: &'static str, error: AuthError) -> ExitCode {
     };
     let exit = if error.retryable() {
         4
-    } else if matches!(error, AuthError::InvalidSite) {
+    } else if matches!(
+        error,
+        AuthError::InvalidSite | AuthError::MutationRequiresLoopback
+    ) {
         2
     } else {
         3
@@ -353,6 +368,78 @@ fn prepare_command(args: &[OsString]) -> ExitCode {
     )
 }
 
+fn state_problem(command: &'static str, error: StateError) -> ExitCode {
+    let (code, next, exit) = match error {
+        StateError::Job(error) => {
+            let (problem, exit) = Problem::job(command, error);
+            return emit(problem, exit);
+        }
+        StateError::Auth(error) => return auth_problem(command, error),
+        StateError::Busy => ("JOB_BUSY", "wait", 4),
+        StateError::Integrity => ("JOB_STATE_INTEGRITY_MISMATCH", "review", 5),
+        StateError::Storage => ("JOB_STATE_STORAGE_FAILED", "review", 6),
+        StateError::UseSubmit => ("JOB_NOT_SENT", "submit", 2),
+        StateError::UseResume => ("JOB_ALREADY_ATTEMPTED", "resume", 2),
+        StateError::NoReceipt => ("ARCHIVE_EVIDENCE_RECEIPT_REQUIRED", "resume", 3),
+    };
+    emit(
+        json!({"command":command,"status":"blocked","code":code,"nextAction":next,
+        "retryable":exit==4}),
+        exit,
+    )
+}
+
+fn job_state_result(
+    command: &'static str,
+    live: bool,
+    result: Result<(PreparedJob, JobState), StateError>,
+) -> ExitCode {
+    match result {
+        Ok((job, state)) => {
+            let manifest = job.manifest();
+            let exit = if live { state.execution_exit() } else { 0 };
+            let status = match exit {
+                0 => "ok",
+                3 => "review",
+                4 => "pending",
+                _ => "blocked",
+            };
+            emit(
+                json!({"command":command,"status":status,"jobState":"prepared","jobId":job.id(),
+                    "jobSchema":manifest.schema,"stateSchema":state.schema,
+                    "matchMapId":manifest.match_map_id,"evidenceRevision":manifest.evidence_revision,
+                    "demoSha256":manifest.demo_sha256,"archiveSha256":manifest.archive_sha256,
+                    "archiveBytes":manifest.archive_bytes,"requestDigest":manifest.request_digest,
+                    "requestBytes":manifest.request_bytes,"idempotencyKey":manifest.idempotency_key,
+                    "evidence":state.evidence,"archive":state.archive,"nextAction":state.next_action(),
+                }),
+                exit,
+            )
+        }
+        Err(error) => state_problem(command, error),
+    }
+}
+
+fn isolated_command(
+    command: &'static str,
+    id: &OsString,
+    root: &OsString,
+    site: &OsString,
+    action: Action,
+) -> ExitCode {
+    let (Some(id), Some(raw)) = (id.to_str(), site.to_str()) else {
+        return emit(Problem::argument(command), 2);
+    };
+    let site = match Site::parse(raw) {
+        Ok(site) => site,
+        Err(error) => return auth_problem(command, error),
+    };
+    let result = JobStore::open(Path::new(root))
+        .map_err(StateError::Job)
+        .and_then(|store| store.execute_isolated(id, site, action));
+    job_state_result(command, true, result)
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Interpret command syntax as text; pass original OS-native paths through.
@@ -379,8 +466,8 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume"],
-                "jobSchema":job::JOB_SCHEMA,
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume", "submit", "archive retry"],
+                "jobSchema":job::JOB_SCHEMA, "stateSchema":job::state::STATE_SCHEMA,
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
@@ -406,6 +493,26 @@ fn main() -> ExitCode {
         (Some("pair"), _) => emit(Problem::argument("pair"), 2),
         (Some("targets"), _) => emit(Problem::argument("targets"), 2),
         (Some("prepare"), args) => prepare_command(args),
+        (Some("submit"), [id, root_flag, root, site_flag, site, isolated])
+            if root_flag == "--job-root" && site_flag == "--site" && isolated == "--isolated" =>
+        {
+            isolated_command("submit", id, root, site, Action::Submit)
+        }
+        (Some("resume"), [id, root_flag, root, site_flag, site, isolated])
+            if root_flag == "--job-root" && site_flag == "--site" && isolated == "--isolated" =>
+        {
+            isolated_command("resume", id, root, site, Action::Resume)
+        }
+        (Some("archive"), [retry, id, root_flag, root, site_flag, site, isolated])
+            if retry == "retry"
+                && root_flag == "--job-root"
+                && site_flag == "--site"
+                && isolated == "--isolated" =>
+        {
+            isolated_command("archive_retry", id, root, site, Action::ArchiveRetry)
+        }
+        (Some("submit"), _) => emit(Problem::argument("submit"), 2),
+        (Some("archive"), _) => emit(Problem::argument("archive_retry"), 2),
         (Some(command @ ("resume" | "status")), [id, flag, root]) if flag == "--job-root" => {
             let command = if command == "resume" {
                 "resume"
@@ -415,9 +522,12 @@ fn main() -> ExitCode {
             let Some(id) = id.to_str() else {
                 return emit(Problem::argument(command), 2);
             };
-            job_result(
+            job_state_result(
                 command,
-                JobStore::open(Path::new(root)).and_then(|store| store.resume(id)),
+                false,
+                JobStore::open(Path::new(root))
+                    .map_err(StateError::Job)
+                    .and_then(|store| store.status(id)),
             )
         }
         (Some(command @ ("resume" | "status")), _) => emit(

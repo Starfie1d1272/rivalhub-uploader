@@ -34,5 +34,29 @@ rivalhub-uploader resume JOB_ID --job-root JOBS --json
 ```
 
 先建立专用 JOBS 根目录（Windows 选本用户 LocalAppData 子目录；Unix 权限 700）。
-`status` 和 `resume` 在此候选都只是本机完整性验证，不发送请求，也不会隐式
-创建或重新导出作业。
+不带站点参数的 `status` 和 `resume` 只读取本机完整性及上次保存的远端
+状态，不连接网站，也不会隐式创建或重新导出作业。
+
+## 隔离提交与恢复
+
+使用已通过 `pair start/poll` 获得的当前真实 active pairing 绑定，候选网络写入
+**仅允许 loopback 隔离服务**；未开启线上写入。手动传给 `prepare` 的 GUID
+不能替代系统凭据绑定校验。
+
+```sh
+rivalhub-uploader submit JOB_ID --job-root JOBS --site http://127.0.0.1:3000 --isolated --json
+rivalhub-uploader resume JOB_ID --job-root JOBS --site http://127.0.0.1:3000 --isolated --json
+rivalhub-uploader archive retry JOB_ID --job-root JOBS --site http://127.0.0.1:3000 --isolated --json
+```
+
+每个作业通过原生文件锁排除进程间重复写入，`state.json` 原子保存提交前的可能
+已发送状态、有效 Evidence 回执及独立归档回执。提交前读取当前目录并核对
+目标与 revision，重新检查系统凭据的实际配对。已收到 Evidence 回执后只核对
+目录和归档，不重新 POST。无回执的同 Demo hash 不证明本请求成功；只在目录
+无其它提交且身份与目标不变时显式按原 key 重试。归档使用已经读入并验证的
+同一 ZIP 字节（10MiB网站限额），原导出文件不会再次生成。操作中断后可通过
+`status` 读取持久状态，按 `nextAction` 决定下一步；每次显式操作的网络
+写入次数有界，不自动无限重试。归档重试只允许已有准确 Evidence 回执的作业。
+
+
+A definite client-update requirement or permission denial allows an explicit `resume` after recovery with the same active pairing and unchanged target. A definite archive endpoint 404 or permission denial allows `archive retry` only, using the existing Evidence receipt and exact ZIP. Each operation is bounded to three attempts; archive 413 is `ARCHIVE_TOO_LARGE`, not a retryable error.

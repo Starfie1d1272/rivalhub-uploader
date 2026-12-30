@@ -1,6 +1,7 @@
 //! Native RivalHub pairing and authorized directory reads. Tokens never
 //! cross the CLI result boundary and there is no filesystem credential fallback.
 mod mutation;
+pub(crate) use mutation::MAX_ARCHIVE_BYTES;
 mod vault;
 pub use mutation::{
     ArchiveReceipt, ArchiveStatus, ArchiveUpload, AuthorizedTransport, EvidenceReceipt,

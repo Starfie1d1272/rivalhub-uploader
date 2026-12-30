@@ -7,7 +7,7 @@ use crate::evidence::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::{Body, http::Response};
 
-const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 pub(super) const UPLOADER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
