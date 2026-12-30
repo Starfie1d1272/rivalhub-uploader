@@ -20,7 +20,7 @@ $Source = (Resolve-Path "$PSScriptRoot/..").Path
 $Build = New-Item -ItemType Directory -Path "$Out/build"
 Push-Location $Source
 try {
-    cargo build --offline --locked --release --features desktop --bins --target x86_64-pc-windows-msvc --target-dir $Build.FullName
+    cargo build --offline --locked --release --features desktop,private-candidate --bins --target x86_64-pc-windows-msvc --target-dir $Build.FullName
 } finally {
     Pop-Location
 }

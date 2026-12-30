@@ -31,9 +31,17 @@ Source: "{#PayloadDir}\tools\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}\tools"; 
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetDir, LegacyDir: String;
 begin
   Result := '';
-  if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue)),
+  TargetDir := RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue));
+  if CompareText(TargetDir,
     ExpandConstant('{localappdata}\Programs\RivalHub Uploader Private Candidate')) <> 0 then
-    Result := 'The private candidate requires its separate test installation directory.';
+    Result := 'The private candidate requires its separate test installation directory.'
+  else if RegQueryStringValue(HKCU64,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7647899F-A612-4C70-9B49-B7D289609F32}_is1',
+    'Inno Setup: App Path', LegacyDir) then
+    if CompareText(TargetDir, RemoveBackslashUnlessRoot(ExpandFileName(LegacyDir))) = 0 then
+      Result := 'The legacy uploader is registered at this directory. This candidate will not replace it.';
 end;

@@ -24,10 +24,15 @@ impl Site {
     pub fn parse(raw: &str) -> Result<Self, AuthError> {
         let u = Url::parse(raw.trim()).map_err(|_| AuthError::InvalidSite)?;
         let loopback = match u.host().ok_or(AuthError::InvalidSite)? {
-            Host::Domain(host) => host == "localhost",
+            // The private package never resolves a hostname: an overridden
+            // localhost mapping must not reach a network or a legacy vault item.
+            Host::Domain(host) => !cfg!(feature = "private-candidate") && host == "localhost",
             Host::Ipv4(address) => address == std::net::Ipv4Addr::LOCALHOST,
             Host::Ipv6(address) => address == std::net::Ipv6Addr::LOCALHOST,
         };
+        if cfg!(feature = "private-candidate") && !loopback {
+            return Err(AuthError::InvalidSite);
+        }
         if !u.username().is_empty()
             || u.password().is_some()
             || u.path() != "/"

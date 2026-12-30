@@ -9,6 +9,13 @@ the packages private. No generated binaries belong in this repository.
 Use the locked Rust toolchain and populate its cache with the pinned private
 DAK source before running either builder. Use a fresh output directory (for
 example under ignored target/) and the official [CS2DF 6.2.0 release](https://github.com/Starfie1d1272/cs2-demo-format/releases/tag/v6.2.0).
+Both builders enable the private-candidate feature for the CLI and desktop.
+It accepts only a literal 127.0.0.1 or [::1] origin (no hostnames) before
+credential, job or network access. Both programs share only this package's
+Credential Manager/Keychain service com.starfie1d.rivalhub-demo-uploader.candidate
+and its .pending/.active entries, even if a legacy client used the same origin.
+Use an independent private job directory; don't open the legacy job root.
+
 Both builders check the entire exporter archive before extraction, ask the
 packed CLI to verify the binary digest, then run the bundled exporter to
 verify its version. User files, state and credentials are not build inputs.
@@ -28,11 +35,15 @@ pwsh -NoProfile -File scripts/package-candidate-windows.ps1 -ExporterArchive C:\
 Omit -Iscc for portable ZIP only. With it, Setup is under setup/ and the
 portable archive is next to it. The per-user **private test** Setup uses
 LOCALAPPDATA\Programs\RivalHub Uploader Private Candidate, refuses another
-install directory, does not close running applications, and has no
-post-install launch or updater. It doesn't install WebView2, write to PATH
-or need .NET/Python/Node. The Windows desktop needs a working Microsoft
-WebView2 Evergreen Runtime; the CLI does not. Neither final container is
-Authenticode-signed. Inspect with an independent ZIP tool and with innoextract
+install directory and a conflicting legacy 1.0.1 registration at that same
+path. It does not close running applications and has no
+post-install launch or updater. It makes no PATH changes and doesn't bundle
+or install any system runtime. All three EXEs import the Windows UCRT and
+VCRUNTIME140.dll; the desktop also imports VCRUNTIME140_1.dll and loads
+WebView2 Evergreen. Verify the x64 Microsoft Visual C++ 2015–2022
+Redistributable/UCRT and WebView2 on a clean machine before GUI acceptance;
+the CLI and exporter don't need WebView2. No CLR loader was present in the
+import audit. Neither final container is Authenticode-signed. Inspect with an independent ZIP tool and with innoextract
 --test / --extract for the verified Inno version; **don't run Setup just to
 inspect it**. The portable ZIP never registers a managed install.
 
@@ -53,8 +64,19 @@ private test job root and a unique disposable loopback site explicitly; do
 not use an existing user's site/configuration. The desktop intentionally has
 no production/default site or job root, so launch it by command in a
 separately approved GUI window, not via Finder, Setup or a default shortcut.
-For Windows the paths are PAYLOAD\rivalhub-uploader-desktop.exe and
-PAYLOAD\tools\cs2df.exe. For macOS run:
+For Windows run the commands below after unpacking the portable ZIP. For an
+already authorized disposable installation, set $payload to the private
+Setup directory under LOCALAPPDATA\Programs instead.
+
+```powershell
+$payload = 'C:\test\unpacked-candidate'
+$exporter = Join-Path $payload 'tools\cs2df.exe'
+& "$payload\rivalhub-uploader.exe" exporter $exporter --json
+# Only in the approved GUI test window:
+& "$payload\rivalhub-uploader-desktop.exe" --site $loopback --job-root $jobs --exporter $exporter
+```
+
+For macOS run:
 
 ```sh
 app='/path/to/RivalHub Uploader Private Candidate.app/Contents'
@@ -68,11 +90,11 @@ Use the same --exporter path when the CLI prepares raw DEM. ZIP inputs don't
 need the exporter. Runtime checks read and hash the packaged exporter before
 running it; neither CLI nor desktop implicitly downloads/replaces it.
 
-### Windows packaging evidence
+### Native packaging evidence
 
 At application base eaf866ffd552a5fa79c268a7c9a7ff1189a2885d, Windows x64
-optimized locked builds produced a 4,018,688-byte CLI and 4,372,992-byte
-desktop EXE. Inno 6.2.2 compiled in 2.672 s after the 38.91 s Rust build.
+optimized locked private builds produced a 4,018,176-byte CLI and 4,373,504-byte
+desktop EXE. Inno 6.2.2 compiled in 2.703 s after the 44.24 s Rust build.
 The Windows exporter archive pinned by the recipe has SHA-256
 e0fb7b01e0562a9c10422a5788d6ca4e5d0b4078eeb2fd85bc453d87eb0c0c48;
 both extracted packages independently passed the CLI binary check
@@ -80,11 +102,21 @@ d7fcbcd75c34ece6f784e1a917f73e02e195e398b5efcac49fca779aee6ef04f
 and the exporter reported cs2df 6.2.0. Inno extraction and ZIP extraction
 contained byte-identical seven-file payloads: two Uploader EXEs, private
 license, CS2DF EXE and the three upstream package notices/docs.
+On native macOS arm64 (19.13 s Rust build), the DMG checksum verified and
+the app was inspected on a read-only mount: three arm64 Mach-O executables,
+system runtime frameworks, its separate bundle ID, CLI/exporter verification
+and exact official binary SHA-256
+f3f69799520f0d49ec948d51629a2beb276ea9e83a533f6d13698fe4e51941fc.
+The packaged CLI refused remote pairing and directory actions on both test
+hosts; Windows additionally checked remote submit/resume/archive rejection.
+The packaged CLIs paired only against synthetic literal-loopback servers and
+removed their test entries from both native credential stores.
 
 | Private artifact | Bytes | SHA-256 |
 | --- | ---: | --- |
-| Windows x64 portable ZIP | 7,163,560 | 1584ea2e0543e77bc63691d2876b73c2149f36d45c581da91a35de9c247cd5f2 |
-| Windows x64 per-user Setup EXE | 5,437,121 | bfe53866a7528d23b70552167dfd44fe9c297f7e429b7b81d585f83d1f11a6fa |
+| Windows x64 portable ZIP | 7,163,379 | 4e1e5f1962cf41405b865aaa478d46bea4a4d7f02bc84fea2b1d4a92cef1715c |
+| Windows x64 per-user Setup EXE | 5,437,303 | 1814b68d8a30502afc2522846c9ce73d7569897b38c7c1fd377b54f5e39d9b14 |
+| macOS arm64 manual DMG | 8,178,264 | 91085f7ec3b454d3e4ef77f317b508cee70561929605541704d8226f1bf0fe1d |
 
 These are local observations, not CI timings. The existing 180 s PR check and
 600 s release workflow budgets are unchanged. Archive inspection and CLI
@@ -99,7 +131,7 @@ The exact legacy source is [uploader-v1.0.1, 1b8bcdd](https://github.com/Starfie
 | Windows registration | Product rivalhub-demo-uploader; Inno AppId {7647899F-A612-4C70-9B49-B7D289609F32}; HKCU 64-bit Uninstall entry with suffix _is1; per-user, default LOCALAPPDATA\Programs\RivalHub Demo Uploader. Real upgrade must continue using the registered original directory, including other valid paths, and the old executable/shortcut entry (rivalhub-demo-uploader.exe). This private setup deliberately does none of that. |
 | macOS identity | RivalHub Demo Uploader.app, dev.cs2dak.rivalhub-uploader. The candidate uses a separate .candidate bundle ID. Keep manual DMG in scope; no Sparkle compatibility claimed. |
 | Local configuration | Legacy connection.json, log and uploader.instance.lock under LOCALAPPDATA\RivalHub Demo Uploader / ~/Library/Application Support/RivalHub Demo Uploader. Legacy reads connection metadata from disk; the candidate requires explicit site and job-root and does not migrate it. Preserve old user data on upgrade, rollback and uninstall. |
-| Credentials | Active service com.starfie1d.rivalhub-demo-uploader, account SHA-256 of the origin; Windows generic Credential Manager target SERVICE:ACCOUNT, username ACCOUNT, UTF-16LE, CRED_PERSIST_LOCAL_MACHINE; Mac Keychain service/account pair. Candidate matches active location and value and adds independent .pending and .active service entries. That is location/wire compatibility, not proof that an older token can authenticate the new protocol, shares the same canonical origin string, or survives Keychain ACL under the new signed binary. |
+| Credentials | Active service com.starfie1d.rivalhub-demo-uploader, account SHA-256 of the origin; Windows generic Credential Manager target SERVICE:ACCOUNT, username ACCOUNT, UTF-16LE, CRED_PERSIST_LOCAL_MACHINE; Mac Keychain service/account pair. The normal unfeatured CLI retains that location and wire value and adds .pending and .active; this packaged test build instead uses the separate .candidate services listed above and never touches legacy credentials. In the normal lane, new mutations require a matching active identity, so the legacy bearer alone is insufficient. The canonical origin, legacy token migration and signed Keychain ACL still need isolated acceptance. |
 | Jobs/receipts | The old UI retains an in-flight unconfirmed receipt for confirmation/retry; the candidate uses its own durable job store. No automatic import from legacy UI state. Before migration drain or independently reconcile each in-flight submission, preserve server import/receipt/archive references and existing local job bytes, and never re-POST Evidence solely because of a version change. |
 | Busy/update | Old updater gates applying on busy tokens/window readiness and uses a per-user single-instance lock and installer relaunch args. Existing protection has not been implemented or proven across these two clients; do not point the old updater at this candidate. No auto-update, old release bridge, manifest signing or production origin is configured by these scripts. |
 
@@ -134,4 +166,4 @@ on the owner's account:
 
 Until these gates pass, keep the old release, account, installation and live
 data intact. Package verification, graphical acceptance, upgrade,
-distribution authentication and production rollout remain separate.
+distribution authentication and production rollout remain separate. Before formal distribution, audit and include required notices for the locked Rust dependencies as well as the bundled CS2DF notices.

@@ -43,6 +43,72 @@ fn cli(args: &[&OsStr], exit: i32) -> Value {
     result
 }
 
+#[cfg(feature = "private-candidate")]
+#[test]
+fn private_package_rejects_non_loopback_before_credentials_or_job_access() {
+    let remote = "https://candidate-rejection.invalid";
+    let job = "a".repeat(64);
+    let missing = "private-candidate-no-such-job-data";
+    let commands = [
+        vec!["pair", "start", "--site", remote],
+        vec!["pair", "poll", "--site", remote],
+        vec!["pair", "revoke", "--site", remote],
+        vec!["pair", "forget-local", "--site", remote],
+        vec!["targets", "--site", remote],
+        vec![
+            "submit",
+            &job,
+            "--job-root",
+            missing,
+            "--site",
+            remote,
+            "--isolated",
+        ],
+        vec![
+            "resume",
+            &job,
+            "--job-root",
+            missing,
+            "--site",
+            remote,
+            "--isolated",
+        ],
+        vec![
+            "archive",
+            "retry",
+            &job,
+            "--job-root",
+            missing,
+            "--site",
+            remote,
+            "--isolated",
+        ],
+        vec![
+            "batch",
+            missing,
+            "--job-root",
+            missing,
+            "--site",
+            remote,
+            "--isolated",
+            "--ndjson",
+        ],
+        vec!["pair", "start", "--site", "http://localhost:9"],
+    ];
+    for command in commands {
+        let args: Vec<_> = command.iter().copied().map(OsStr::new).collect();
+        let report = cli(&args, 2);
+        assert_eq!(report["code"], "INVALID_SITE_ORIGIN", "{command:?}");
+    }
+    for raw in ["http://127.0.0.1:9", "http://[::1]:9"] {
+        assert!(
+            rivalhub_uploader::auth::Site::parse(raw)
+                .unwrap()
+                .is_loopback()
+        );
+    }
+}
+
 #[test]
 fn cleanup_only_removes_one_expired_exact_confirmed_copy() {
     use rivalhub_uploader::{
@@ -563,7 +629,11 @@ fn plan_a_real_public_map_against_an_offline_directory() {
             OsStr::new("--job-root"),
             jobs.path().as_os_str(),
             OsStr::new("--origin"),
-            OsStr::new("https://example.invalid"),
+            OsStr::new(if cfg!(feature = "private-candidate") {
+                "http://127.0.0.1:9"
+            } else {
+                "https://example.invalid"
+            }),
             OsStr::new("--active-pairing-id"),
             OsStr::new("11111111-1111-4111-8111-111111111111"),
         ],
@@ -600,7 +670,14 @@ fn plan_a_real_public_map_against_an_offline_directory() {
         ],
         2,
     );
-    assert_eq!(blocked["code"], "MUTATION_REQUIRES_ISOLATED_SITE");
+    assert_eq!(
+        blocked["code"],
+        if cfg!(feature = "private-candidate") {
+            "INVALID_SITE_ORIGIN"
+        } else {
+            "MUTATION_REQUIRES_ISOLATED_SITE"
+        },
+    );
     let offline = cli(
         &[
             OsStr::new("status"),
