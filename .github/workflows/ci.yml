@@ -77,10 +77,10 @@ jobs:
           curl --fail --location --max-time 45 "https://github.com/Starfie1d1272/cs2-demo-format/releases/download/v6.2.0/$asset" --output "$check_dir/$asset"
           test "$(openssl dgst -sha256 "$check_dir/$asset" | awk '{print $NF}')" = "$digest"
           if [[ "$ext" = .exe ]]; then
-            unzip -p "$check_dir/$asset" cs2df.exe > "$check_dir/cs2df.exe"
+            ZIP_PATH="$(cygpath -w "$check_dir/$asset")" ZIP_DEST="$(cygpath -w "$check_dir")" pwsh -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:ZIP_DEST'
           else
             tar -xf "$check_dir/$asset" -C "$check_dir" cs2df
           fi
           binary="$check_dir/cs2df$ext"
           "./target/debug/rivalhub-uploader$ext" exporter "$binary" --json
-          test "$("$binary" --version)" = 'cs2df 6.2.0'
+          test "$("$binary" --version | tr -d '\r')" = 'cs2df 6.2.0'
