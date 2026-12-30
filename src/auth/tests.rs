@@ -274,8 +274,11 @@ fn forbidden_redirect_and_invalid_approval_link_never_cross_the_origin() {
 
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "creates and removes only synthetic native entries for an ephemeral loopback port"]
+#[ignore = "needs pinned public ZIP and creates only synthetic native entries for ephemeral loopback"]
 fn loopback_flow_with_real_windows_credential_manager() {
+    use crate::evidence::{Directory, Selection};
+    use crate::job::{JobBinding, JobStore, tests::fixture_catalog};
+    static FROZEN: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     const RAW: &[u8] = b"synthetic raw input; verified using only its hash";
     const MAP: &str = "10000000-0000-4000-8000-000000000004";
     const REV: &str = "fixture-revision-1";
@@ -308,6 +311,30 @@ fn loopback_flow_with_real_windows_credential_manager() {
         events,
         |_, r| (200, "", batch_directory(r, true)),
         |_, r| (200, "", batch_directory(r, false)),
+        |_, r| {
+            assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+            verify_bearer(&r);
+            (200, "", FROZEN.get().unwrap().clone())
+        },
+        |_, r| {
+            assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
+            assert_eq!(r.headers["authorization"], format!("Bearer {ACCESS}"));
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            (
+                200,
+                "",
+                json!({"status":"synced","importId":ACTIVE_ID,"matchMapId":MAP,
+                "demoSha256":body["source"]["demoSha256"],"issues":[]}),
+            )
+        },
+        |_, r| {
+            assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+            (503, "", json!({}))
+        },
+        |_, r| {
+            assert!(r.line.starts_with("GET /api/integrations/dak/events?"));
+            (503, "", json!({}))
+        },
         revoke,
     ]);
     let native = NativeVault::available().unwrap();
@@ -351,7 +378,27 @@ fn loopback_flow_with_real_windows_credential_manager() {
     std::fs::write(&source, RAW).unwrap();
     let row = json!({"action":"prepare_submit", "source":source, "mapId":MAP, "revision":REV,
         "exporter":root.path().join("unused.exe")});
-    std::fs::write(&list, format!("{row}\n{row}\n")).unwrap();
+    let fixture = std::path::PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
+    let store = JobStore::open(root.path()).unwrap();
+    let input = store.prepare_zip(&fixture).unwrap();
+    let catalog = fixture_catalog(&input);
+    FROZEN.set(catalog.clone()).unwrap();
+    let job = store
+        .freeze(
+            input,
+            JobBinding {
+                site_origin: site.origin().into(),
+                pairing_id: ACTIVE_ID.into(),
+            },
+            &Directory::deserialize(catalog).unwrap(),
+            Selection {
+                match_map_id: MAP,
+                revision: REV,
+            },
+        )
+        .unwrap();
+    let frozen = json!({"action":"submit","jobId":job.id()});
+    std::fs::write(&list, format!("{row}\n{row}\n{frozen}\n")).unwrap();
     let out = std::process::Command::new(&binary)
         .arg("batch")
         .arg(&list)
@@ -360,18 +407,36 @@ fn loopback_flow_with_real_windows_credential_manager() {
         .args(["--site", site.origin(), "--isolated", "--ndjson"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
     let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
         .into_iter()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["code"], "CURRENT_TARGET_CHANGED");
     assert_eq!(rows[1]["code"], "ALREADY_SYNCED");
     assert_eq!(rows[0]["exitCode"], 3);
     assert_eq!(rows[1]["exitCode"], 0);
+    assert_eq!(rows[2]["exitCode"], 4);
+    assert_eq!(rows[2]["jobId"], job.id());
+    assert_eq!(rows[2]["evidence"]["phase"], "received");
+    assert_eq!(rows[2]["nextAction"], "resume");
     assert!(!String::from_utf8_lossy(&out.stdout).contains(ACCESS));
     assert!(!String::from_utf8_lossy(&out.stderr).contains(ACCESS));
+
+    let resume = std::process::Command::new(&binary)
+        .args(["resume", job.id(), "--job-root"])
+        .arg(root.path())
+        .args(["--site", site.origin(), "--isolated", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(resume.status.code(), Some(4), "{resume:?}");
+    let pending: Value = serde_json::from_slice(&resume.stdout).unwrap();
+    assert_eq!(pending["jobId"], job.id());
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["evidence"]["phase"], "received");
+    assert_eq!(pending["archive"]["phase"], "not_started");
+    assert_eq!(pending["nextAction"], "resume");
     assert_eq!(run(&["pair", "revoke"], 0)["revoked"], true);
     assert!(native.read(&site, Item::Active).unwrap().is_none());
     assert!(native.read(&site, Item::Pending).unwrap().is_none());

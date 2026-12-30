@@ -1,4 +1,5 @@
 //! Local, immutable prepared jobs. No credentials or network writes.
+mod claim;
 mod existing;
 pub use existing::{LivePreparation, PreparationReview};
 pub mod state;

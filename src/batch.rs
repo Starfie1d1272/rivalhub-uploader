@@ -1,6 +1,6 @@
 use crate::{
     CANCELLED, Outcome, Problem, auth_outcome, cancellation, cancelled, contract, emit_outcome,
-    job_state_result, live_preparation_outcome, state_problem,
+    execution_outcome, live_preparation_outcome, state_problem, valid_job_id,
 };
 use rivalhub_uploader::{
     auth::{AuthError, AuthorizedTransport, Site},
@@ -72,12 +72,6 @@ fn execute(
         return cancellation("batch", "input", "retry_input");
     }
     // The first eligible row pins the same identity for the whole invocation.
-    let valid_job = |id: &str| {
-        id.len() == 64
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
     match &row {
         Row::PrepareSubmit {
             source,
@@ -94,7 +88,7 @@ fn execute(
             return bad_row();
         }
         Row::Submit { job_id } | Row::Resume { job_id } | Row::ArchiveRetry { job_id }
-            if !valid_job(job_id) =>
+            if !valid_job_id(job_id) =>
         {
             return bad_row();
         }
@@ -103,7 +97,16 @@ fn execute(
     if pinned.is_none() {
         match AuthorizedTransport::isolated(site.clone()) {
             Ok(client) => *pinned = Some(client),
-            Err(error) => return auth_outcome("batch", error),
+            Err(error) => {
+                return match &row {
+                    Row::Submit { job_id }
+                    | Row::Resume { job_id }
+                    | Row::ArchiveRetry { job_id } => {
+                        execution_outcome("batch", store, job_id, Err(StateError::Auth(error)))
+                    }
+                    Row::PrepareSubmit { .. } => auth_outcome("batch", error),
+                };
+            }
         }
     }
     let client = pinned.as_ref().expect("initialized isolated session");
@@ -139,13 +142,12 @@ fn execute(
         Row::Resume { job_id } => (Action::Resume, job_id),
         Row::ArchiveRetry { job_id } => (Action::ArchiveRetry, job_id),
     };
-    let (mut report, exit) = job_state_result(
+    execution_outcome(
         "batch",
-        true,
+        store,
+        &job_id,
         store.execute_bound(&job_id, client, action, &CANCELLED),
-    );
-    report["jobId"] = json!(job_id);
-    (report, exit)
+    )
 }
 
 pub fn run(path: &Path, root: &Path, raw_site: &OsStr) -> ExitCode {
@@ -180,7 +182,7 @@ pub fn run(path: &Path, root: &Path, raw_site: &OsStr) -> ExitCode {
 
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::with_capacity(MAX_LINE_BYTES);
-    let mut line = 0;
+    let mut line = 0u64;
     let mut aggregate = 0;
     let mut pinned = None;
     loop {

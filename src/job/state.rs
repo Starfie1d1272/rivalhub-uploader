@@ -32,6 +32,7 @@ pub enum StateError {
     UseResume,
     NoReceipt,
     Interrupted,
+    EarlierEvidence([u8; 64]),
 }
 impl From<JobError> for StateError {
     fn from(e: JobError) -> Self {
@@ -680,6 +681,9 @@ impl JobStore {
         {
             return Ok(());
         }
+        let origin = &binding.site_origin;
+        let map_id = locked.job.manifest.match_map_id.clone();
+        self.check_claim(origin, &map_id, Some(&locked.job.id))?;
         if locked.state.interrupted {
             locked.state.interrupted = false;
             locked.save()?;
@@ -764,6 +768,7 @@ impl JobStore {
                 &locked.state.evidence,
                 EvidenceProgress::AwaitingReceipt { .. }
             );
+            let new_claim = self.claim_evidence(origin, &map_id, &locked.job.id)?;
             let attempts = attempts + 1;
             let prior = std::mem::replace(
                 &mut locked.state.evidence,
@@ -776,6 +781,9 @@ impl JobStore {
             if stopped() {
                 locked.state.evidence = prior;
                 locked.save()?;
+                if new_claim && attempts == 1 {
+                    self.release_claim(origin, &map_id, &locked.job.id)?;
+                }
                 return Ok(());
             }
             match client.post_evidence(request) {
@@ -815,6 +823,11 @@ impl JobStore {
                         EvidenceProgress::Rejected { attempts, failure }
                     };
                     locked.save()?;
+                    if attempts == 1
+                        && matches!(locked.state.evidence, EvidenceProgress::Rejected { .. })
+                    {
+                        self.release_claim(origin, &map_id, &locked.job.id)?;
+                    }
                     return Ok(());
                 }
             }
@@ -838,6 +851,11 @@ impl JobStore {
             CurrentEvidence::Synced | CurrentEvidence::NeedsAttention
         ) {
             return Ok(());
+        }
+        if !archive_only {
+            // Ownership remains durable until the exact ACK is visible in the
+            // current directory. The upload has then been reconciled.
+            self.release_claim(origin, &map_id, &locked.job.id)?;
         }
         let Observation::Current(map) = observed else {
             unreachable!()
@@ -928,6 +946,7 @@ impl JobStore {
         if stopped() {
             return Ok(());
         }
+        self.check_claim(origin, &map_id, Some(&locked.job.id))?;
         let attempts = attempts + 1;
         let prior = std::mem::replace(
             &mut locked.state.archive,

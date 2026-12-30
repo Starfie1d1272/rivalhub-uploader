@@ -515,6 +515,14 @@ fn state_problem(command: &'static str, error: StateError) -> Outcome {
         }
         StateError::Auth(error) => return auth_outcome(command, error),
         StateError::Interrupted => return cancellation(command, "prepare", "retry_input"),
+        StateError::EarlierEvidence(id) => {
+            return (
+                json!({"command":command,"status":"pending",
+            "code":"EARLIER_EVIDENCE_UNRESOLVED","stage":"reconcile","retryable":true,
+            "jobId":String::from_utf8_lossy(&id),"nextAction":"inspect_original_job"}),
+                4,
+            );
+        }
         StateError::Busy => ("JOB_BUSY", "wait", 4),
         StateError::Integrity => ("JOB_STATE_INTEGRITY_MISMATCH", "review", 5),
         StateError::Storage => ("JOB_STATE_STORAGE_FAILED", "review", 6),
@@ -577,6 +585,87 @@ fn job_state_result(
     }
 }
 
+fn valid_job_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn execution_outcome(
+    command: &'static str,
+    store: &JobStore,
+    id: &str,
+    result: Result<(PreparedJob, JobState), StateError>,
+) -> Outcome {
+    let Err(error) = result else {
+        return job_state_result(command, true, result);
+    };
+    let mut problem = state_problem(command, error);
+    if matches!(error, StateError::EarlierEvidence(_)) {
+        return problem;
+    }
+    if !valid_job_id(id) {
+        return problem;
+    }
+    problem.0["jobId"] = json!(id);
+    // Failed follow-up reads (including a failed binding recheck) do not erase
+    // the state already synced to disk before the operation returned.
+    let Ok((job, state)) = store.status(id) else {
+        return problem;
+    };
+    let recovery = state.next_action();
+    let (mut report, _) = job_state_result(command, false, Ok((job, state)));
+    let (fields, exit) = problem;
+    report
+        .as_object_mut()
+        .expect("job report is an object")
+        .extend(fields.as_object().expect("problem is an object").clone());
+    report["recoveryAction"] = json!(recovery);
+    report["nextAction"] = json!(match error {
+        StateError::Busy => "wait",
+        StateError::Integrity | StateError::Storage => "review",
+        StateError::Job(job::JobError::InvalidBinding)
+        | StateError::Auth(
+            AuthError::NoCredential
+            | AuthError::NoPairingIdentity
+            | AuthError::Http {
+                status: 401 | 403, ..
+            },
+        ) => "restore_pairing",
+        StateError::Auth(auth_error) if !auth_error.retryable() => "review",
+        _ => recovery,
+    });
+    if exit == 4 && matches!(recovery, "resume" | "archive_retry" | "wait") {
+        report["status"] = json!("pending");
+    }
+    if cancelled() && !matches!(error, StateError::Storage | StateError::Integrity) {
+        report["status"] = json!("cancelled");
+        report["stage"] = json!("execution");
+        report["code"] = json!("CANCELLED");
+        return (report, 130);
+    }
+    (report, exit)
+}
+
+fn offline_reopen(command: &'static str, root: &Path, id: &str) -> Outcome {
+    if command == "resume" && cancelled() {
+        return cancellation(command, "read", "resume");
+    }
+    let result = JobStore::open(root)
+        .map_err(StateError::Job)
+        .and_then(|store| store.status(id));
+    let (mut report, exit) = job_state_result(command, false, result);
+    if command == "resume" && cancelled() {
+        report["status"] = json!("cancelled");
+        report["code"] = json!("CANCELLED");
+        report["stage"] = json!("read");
+        report["retryable"] = json!(true);
+        return (report, 130);
+    }
+    (report, exit)
+}
+
 fn isolated_command(
     command: &'static str,
     id: &OsString,
@@ -591,10 +680,12 @@ fn isolated_command(
         Ok(site) => site,
         Err(error) => return auth_problem(command, error),
     };
-    let result = JobStore::open(Path::new(root))
-        .map_err(StateError::Job)
-        .and_then(|store| store.execute_isolated_cancellable(id, site, action, &CANCELLED));
-    emit_outcome(job_state_result(command, true, result))
+    let store = match JobStore::open(Path::new(root)) {
+        Ok(store) => store,
+        Err(error) => return emit_outcome(state_problem(command, StateError::Job(error))),
+    };
+    let result = store.execute_isolated_cancellable(id, site, action, &CANCELLED);
+    emit_outcome(execution_outcome(command, &store, id, result))
 }
 
 fn main() -> ExitCode {
@@ -699,13 +790,7 @@ fn main() -> ExitCode {
             let Some(id) = id.to_str() else {
                 return emit(Problem::argument(command), 2);
             };
-            emit_outcome(job_state_result(
-                command,
-                false,
-                JobStore::open(Path::new(root))
-                    .map_err(StateError::Job)
-                    .and_then(|store| store.status(id)),
-            ))
+            emit_outcome(offline_reopen(command, Path::new(root), id))
         }
         (Some(command @ ("resume" | "status")), _) => emit(
             Problem::argument(if command == "resume" {
