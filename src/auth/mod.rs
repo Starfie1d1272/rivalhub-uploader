@@ -1,6 +1,11 @@
 //! Native RivalHub pairing and authorized directory reads. Tokens never
 //! cross the CLI result boundary and there is no filesystem credential fallback.
+mod mutation;
 mod vault;
+pub use mutation::{
+    ArchiveReceipt, ArchiveStatus, ArchiveUpload, AuthorizedTransport, EvidenceReceipt,
+    EvidenceStatus, MutationError, RejectionCode, UnconfirmedReason,
+};
 mod wire;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,7 @@ pub enum AuthError {
     NoPairingIntent,
     NoCredential,
     NoPairingIdentity,
+    MutationRequiresLoopback,
     Timeout,
     Transport,
     Redirect,
@@ -40,6 +46,7 @@ impl AuthError {
             Self::NoPairingIntent => "PAIRING_NOT_STARTED",
             Self::NoCredential => "PAIRING_REQUIRED",
             Self::NoPairingIdentity => "ACTIVE_PAIRING_ID_UNAVAILABLE",
+            Self::MutationRequiresLoopback => "MUTATION_REQUIRES_ISOLATED_SITE",
             Self::Timeout => "SITE_TIMEOUT",
             Self::Transport => "SITE_CONNECTION_FAILED",
             Self::Redirect => "SITE_REDIRECT_BLOCKED",
@@ -322,7 +329,10 @@ fn targets_with(wire: &Wire, store: &impl Vault) -> Result<Value, AuthError> {
     if !valid_token(&token) {
         return Err(AuthError::CredentialUnavailable);
     }
-    let value = wire.events(&token)?;
+    validate_directory(wire.events(&token)?)
+}
+
+fn validate_directory(value: Value) -> Result<Value, AuthError> {
     if value.get("contractVersion").and_then(Value::as_str)
         != Some(crate::evidence::DIRECTORY_SCHEMA)
     {

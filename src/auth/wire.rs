@@ -1,6 +1,10 @@
 //! Checked origin and read/start/poll transport. No redirects, cookies,
 //! arbitrary client paths, server text passthrough, or production default.
-use super::AuthError;
+use super::{
+    AuthError,
+    mutation::{ArchiveUpload, UPLOADER_VERSION},
+};
+use crate::evidence::PreparedRequest;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -12,7 +16,10 @@ const PREFIX: &str = "/api/integrations/dak";
 const PAIR_BODY_LIMIT: u64 = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Site(String);
+pub struct Site {
+    origin: String,
+    loopback: bool,
+}
 impl Site {
     pub fn parse(raw: &str) -> Result<Self, AuthError> {
         let u = Url::parse(raw.trim()).map_err(|_| AuthError::InvalidSite)?;
@@ -30,11 +37,18 @@ impl Site {
         {
             return Err(AuthError::InvalidSite);
         }
-        Ok(Self(u.origin().ascii_serialization()))
+        Ok(Self {
+            origin: u.origin().ascii_serialization(),
+            loopback,
+        })
     }
 
     pub fn origin(&self) -> &str {
-        &self.0
+        &self.origin
+    }
+
+    pub(super) fn is_loopback(&self) -> bool {
+        self.loopback
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -43,7 +57,7 @@ impl Site {
 
     pub(super) fn authorize_url(&self, raw: &str, id: &str) -> Result<String, AuthError> {
         let u = Url::parse(raw).map_err(|_| AuthError::InvalidResponse)?;
-        if u.origin().ascii_serialization() != self.0
+        if u.origin().ascii_serialization() != self.origin
             || !u.username().is_empty()
             || u.password().is_some()
             || u.fragment().is_some()
@@ -63,12 +77,21 @@ pub(super) struct Wire {
 
 impl Wire {
     pub(super) fn new(site: Site) -> Self {
+        Self::with_timeout(site, Duration::from_secs(20), 4)
+    }
+
+    pub(super) fn for_mutation(site: Site) -> Self {
+        Self::with_timeout(site, Duration::from_secs(45), 0)
+    }
+
+    fn with_timeout(site: Site, timeout: Duration, max_idle_connections: usize) -> Self {
         let config = Agent::config_builder()
             .proxy(None)
+            .max_idle_connections(max_idle_connections)
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(20)));
+            .timeout_global(Some(timeout));
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let config = config.tls_config(
             TlsConfig::builder()
@@ -129,6 +152,41 @@ impl Wire {
         }
         let result: Revocation = read(response, 200, PAIR_BODY_LIMIT)?;
         Ok(result.revoked)
+    }
+
+    pub(super) fn post_frozen(
+        &self,
+        bearer: &str,
+        frozen: &PreparedRequest,
+    ) -> Result<Response<Body>, ureq::Error> {
+        self.agent
+            .post(self.site.endpoint("/evidence"))
+            .header("accept", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .header("x-uploader-version", UPLOADER_VERSION)
+            .header("idempotency-key", &frozen.idempotency_key)
+            .send(frozen.body.as_slice())
+    }
+
+    pub(super) fn put_frozen_archive(
+        &self,
+        bearer: &str,
+        request: &ArchiveUpload<'_>,
+    ) -> Result<Response<Body>, ureq::Error> {
+        self.agent
+            .put(
+                self.site
+                    .endpoint(&format!("/imports/{}/archive", request.import_id)),
+            )
+            .header("accept", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/zip")
+            .header("x-demo-sha256", request.demo_sha256)
+            .header("x-archive-sha256", request.archive_sha256)
+            .header("x-schema-version", request.schema_version)
+            .header("x-exporter-version", request.exporter_version)
+            .send(request.bytes)
     }
 
     pub(super) fn events(&self, token: &str) -> Result<serde_json::Value, AuthError> {
