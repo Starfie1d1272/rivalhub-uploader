@@ -1,5 +1,5 @@
 //! Read-only live preflight and preparation for an existing site's import.
-use super::state::StateError;
+use super::state::{StateError, read_state};
 use super::{
     ExistingImport, JOB_SCHEMA, JobBinding, JobError, JobManifest, JobStore, PreparedJob,
     read_file_bounded, read_private, valid_digest, write_new,
@@ -144,7 +144,23 @@ impl JobStore {
             site_origin: client.binding().origin.clone(),
             pairing_id: client.binding().pairing_id.clone(),
         };
-        self.inspect_claim(&binding.site_origin, &target.match_map_id)?;
+        if let Err(error) = self.inspect_claim(&binding.site_origin, &target.match_map_id) {
+            // Report age only for the exact, current bound inputs. This is a
+            // read-only classification; a claim still forbids new preparation.
+            if let StateError::EarlierEvidence(owner) = error
+                && let Ok(id) = std::str::from_utf8(&owner)
+                && let Ok(job) = self.read_job(id, Some(&binding))
+                && job.target == *target
+                && job.manifest.demo_sha256 == demo
+                && zip_bytes
+                    .as_ref()
+                    .is_none_or(|bytes| super::hash(bytes) == job.manifest.archive_sha256)
+                && read_state(&job, &self.root.join(id)).is_ok_and(|state| state.needs_reconcile())
+            {
+                return Err(StateError::StaleEvidence(owner));
+            }
+            return Err(error);
+        }
         let job = match (import_id, demo_sha256, demo_status) {
             (None, None, "finished_pending_demo") => {
                 let map = if let Some(program) = program {

@@ -129,7 +129,7 @@ fn execute(
             ) {
                 Ok(LivePreparation::Prepared(job)) => (
                     if job.manifest().existing_import.is_some() {
-                        Action::ArchiveRetry
+                        Action::SubmitPreparedArchive
                     } else {
                         Action::Submit
                     },

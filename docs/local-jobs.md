@@ -61,6 +61,23 @@ rivalhub-uploader archive retry JOB_ID --job-root JOBS --site http://127.0.0.1:3
 
 A definite client-update requirement or permission denial allows an explicit `resume` after recovery with the same active pairing and unchanged target. A definite archive endpoint 404 or permission denial allows `archive retry` only, using the existing Evidence receipt and exact ZIP. Each operation is bounded to three attempts; archive 413 is `ARCHIVE_TOO_LARGE`, not a retryable error.
 
+## 未决请求的复核期限
+
+Evidence 从首次 POST 前写入的持久时间起算，archive-only 从冻结本地作业起算。
+满 7 天后，未确认的 Evidence 或尚未确认的归档会显示 `status: "review"`、
+`code: "JOB_NEEDS_RECONCILE"` 和 `nextAction: "review"`。缺少起始时间的旧
+未决作业或本机时钟早于起始时间时同样要求复核；失败、重新打开和再次尝试不会
+刷新起始时间。离线 `status` 只读取，仍返回 0；联网站点操作需要复核时返回 3。
+
+检查原作业和正确网站后，显式运行原 `JOB_ID` 的联机 `resume`，或针对已知
+Evidence 回执的 `archive retry`。批处理中对应显式 `resume` / `archive_retry`
+行；重跑 `prepare_submit` 或 `submit` 不会续发已过期的作业。联机恢复会重新
+核对站点、配对、目标、修订、Demo 哈希和当前回执，且只使用原 key 和原始字节。
+过期归档仅在当前网站明确标注没有归档且支持 `current/1` 时才能续发；已存在
+归档不等同于收到原文件的回执。期限不删除未决文件，不解除 Evidence 占用，
+也不把未确认的作业标为同步。该期限针对原冻结作业；不要以重新导出 DEM
+替代复核。归档没有新增跨作业索引，不会把重新生成的不同 ZIP 视为同一作业。
+
 
 ## 本地 ZIP 保留与清理
 

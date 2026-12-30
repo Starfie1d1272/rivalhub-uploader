@@ -517,12 +517,14 @@ fn state_problem(command: &'static str, error: StateError) -> Outcome {
         }
         StateError::Auth(error) => return auth_outcome(command, error),
         StateError::Interrupted => return cancellation(command, "prepare", "retry_input"),
-        StateError::EarlierEvidence(id) => {
+        StateError::EarlierEvidence(id) | StateError::StaleEvidence(id) => {
+            let stale = matches!(error, StateError::StaleEvidence(_));
             return (
-                json!({"command":command,"status":"pending",
-            "code":"EARLIER_EVIDENCE_UNRESOLVED","stage":"reconcile","retryable":true,
-            "jobId":String::from_utf8_lossy(&id),"nextAction":"inspect_original_job"}),
-                4,
+                json!({"command":command,"status":if stale {"review"} else {"pending"},
+            "code":if stale {"JOB_NEEDS_RECONCILE"} else {"EARLIER_EVIDENCE_UNRESOLVED"},
+            "stage":"reconcile","retryable":!stale,"jobId":String::from_utf8_lossy(&id),
+            "nextAction":if stale {"review"} else {"inspect_original_job"}}),
+                if stale { 3 } else { 4 },
             );
         }
         StateError::Busy => ("JOB_BUSY", "wait", 4),
@@ -547,6 +549,7 @@ fn job_state_result(
     match result {
         Ok((job, state)) => {
             let manifest = job.manifest();
+            let needs_reconcile = state.needs_reconcile();
             let exit = if live && state.interrupted {
                 130
             } else if live {
@@ -555,6 +558,7 @@ fn job_state_result(
                 0
             };
             let status = match exit {
+                0 if needs_reconcile => "review",
                 0 => "ok",
                 3 => "review",
                 4 => "pending",
@@ -570,6 +574,10 @@ fn job_state_result(
                 "requestBytes":manifest.request_bytes,"idempotencyKey":manifest.idempotency_key,
                 "evidence":state.evidence,"archive":state.archive,"nextAction":state.next_action(),
             });
+            if needs_reconcile {
+                report["code"] = json!("JOB_NEEDS_RECONCILE");
+                report["retryable"] = json!(false);
+            }
             if state.interrupted {
                 report["interrupted"] = json!(true);
             }
