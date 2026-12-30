@@ -241,6 +241,58 @@ fn plan_a_real_public_map_against_an_offline_directory() {
         fs::write(path, serde_json::to_vec(&evidence).unwrap()).unwrap();
     }
 
+    // The actual native job entry point consumes the same full V1 facts and
+    // survives a fresh CLI invocation after the original input is removed.
+    #[cfg(windows)]
+    let jobs = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+    #[cfg(not(windows))]
+    let jobs = tempfile::tempdir().unwrap();
+    let job_input = dir.0.join("job input.zip");
+    fs::copy(&zip, &job_input).unwrap();
+    let result = cli(
+        &[
+            OsStr::new("prepare"),
+            job_input.as_os_str(),
+            OsStr::new("--directory"),
+            path.as_os_str(),
+            OsStr::new("--map-id"),
+            OsStr::new(&map_id),
+            OsStr::new("--revision"),
+            OsStr::new("fixture-revision-1"),
+            OsStr::new("--job-root"),
+            jobs.path().as_os_str(),
+            OsStr::new("--origin"),
+            OsStr::new("https://example.invalid"),
+            OsStr::new("--active-pairing-id"),
+            OsStr::new("11111111-1111-4111-8111-111111111111"),
+        ],
+        0,
+    );
+    assert_eq!(result["jobState"], "prepared");
+    assert_eq!(result["requestDigest"], evidence["requestDigest"]);
+    assert_eq!(result["idempotencyKey"], evidence["idempotencyKey"]);
+    fs::remove_file(job_input).unwrap();
+    let id = result["jobId"].as_str().unwrap();
+    for command in ["status", "resume"] {
+        let reopened = cli(
+            &[
+                OsStr::new(command),
+                OsStr::new(id),
+                OsStr::new("--job-root"),
+                jobs.path().as_os_str(),
+            ],
+            0,
+        );
+        assert_eq!(reopened["jobId"], id);
+        assert_eq!(reopened["requestDigest"], result["requestDigest"]);
+        assert_eq!(reopened["archiveSha256"], result["archiveSha256"]);
+    }
+    let job_path = jobs.path().join(id);
+    let request: Value =
+        serde_json::from_slice(&fs::read(job_path.join("request.json")).unwrap()).unwrap();
+    assert_eq!(&request, payload);
+    assert_eq!(fs::read_dir(job_path).unwrap().count(), 3);
+
     // Alter exact source spellings only; retain the same observed enemy kills
     // and source rows. Each raw key must remain distinct despite DAK folding
     // them into one canonical weapon for the conservation cross-check.

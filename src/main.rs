@@ -6,6 +6,7 @@ use rivalhub_uploader::evidence::{
     DIRECTORY_SCHEMA, Disposition, EVIDENCE_SCHEMA, MAX_DIRECTORY_BYTES, MaterializeError,
     PlanInputError, Selection, materialize_file, plan_file,
 };
+use rivalhub_uploader::job::{self, JobBinding, JobStore, PreparedJob};
 use rivalhub_uploader::{
     ANALYSIS_SCHEMA, ANALYSIS_VERSION, AnalysisResult, AnalysisSession, Request, SEMANTIC_PROFILE,
     Severity, analyze,
@@ -33,6 +34,11 @@ Usage: rivalhub-uploader <command>
                                            Export once and analyze offline.
   evidence <file.zip> --directory <catalog.json> --map-id ID --revision REV [--json]
                                             Materialize a new Evidence V1 request offline.
+  prepare <file.zip|file.dem> --directory <catalog.json> --map-id ID --revision REV
+      --job-root DIR --origin HTTPS --active-pairing-id GUID [--exporter <cs2df>] [--json]
+                                            Freeze a local job (no website writes).
+  status <job-id> --job-root DIR [--json]     Verify the prepared job.
+  resume <job-id> --job-root DIR [--json]     Reopen the exact frozen job offline.
 
   pair start|poll|revoke|forget-local --site <origin> [--json]
                                            Manage the local credential and authorization intent.
@@ -261,6 +267,92 @@ fn auth_command(command: &'static str, action: &str, raw: &str) -> ExitCode {
     }
 }
 
+fn job_result(command: &'static str, result: Result<PreparedJob, job::JobError>) -> ExitCode {
+    match result {
+        Ok(job) => {
+            let manifest = job.manifest();
+            emit(
+                json!({
+                    "command":command, "status":"ok", "jobState":"prepared",
+                    "jobId":job.id(), "jobSchema":manifest.schema,
+                    "matchMapId":manifest.match_map_id, "evidenceRevision":manifest.evidence_revision,
+                    "demoSha256":manifest.demo_sha256, "archiveSha256":manifest.archive_sha256,
+                    "archiveBytes":manifest.archive_bytes, "requestDigest":manifest.request_digest,
+                    "requestBytes":manifest.request_bytes, "idempotencyKey":manifest.idempotency_key,
+                }),
+                0,
+            )
+        }
+        Err(error) => {
+            let (problem, exit) = Problem::job(command, error);
+            emit(problem, exit)
+        }
+    }
+}
+
+fn prepare_command(args: &[OsString]) -> ExitCode {
+    let Some((source, options)) = args.split_first() else {
+        return emit(Problem::argument("prepare"), 2);
+    };
+    let mut values = std::collections::BTreeMap::new();
+    let (pairs, remainder) = options.as_chunks::<2>();
+    for pair in pairs {
+        let Some(flag) = pair[0].to_str() else {
+            return emit(Problem::argument("prepare"), 2);
+        };
+        if !matches!(
+            flag,
+            "--directory"
+                | "--map-id"
+                | "--revision"
+                | "--job-root"
+                | "--origin"
+                | "--active-pairing-id"
+                | "--exporter"
+        ) || values.insert(flag, pair[1].as_os_str()).is_some()
+        {
+            return emit(Problem::argument("prepare"), 2);
+        }
+    }
+    if !remainder.is_empty() {
+        return emit(Problem::argument("prepare"), 2);
+    }
+    let (Some(directory), Some(id), Some(revision), Some(root), Some(origin), Some(pairing_id)) = (
+        values.get("--directory"),
+        values.get("--map-id").and_then(|s| s.to_str()),
+        values.get("--revision").and_then(|s| s.to_str()),
+        values.get("--job-root"),
+        values.get("--origin").and_then(|s| s.to_str()),
+        values.get("--active-pairing-id").and_then(|s| s.to_str()),
+    ) else {
+        return emit(Problem::argument("prepare"), 2);
+    };
+    if id.is_empty() || revision.is_empty() {
+        return emit(Problem::argument("prepare"), 2);
+    }
+    let site = match Site::parse(origin) {
+        Ok(site) => site,
+        Err(_) => return emit(Problem::argument("prepare"), 2),
+    };
+    job_result(
+        "prepare",
+        job::prepare_file(
+            Path::new(root),
+            Path::new(source),
+            values.get("--exporter").map(Path::new),
+            Path::new(directory),
+            JobBinding {
+                site_origin: site.origin().into(),
+                pairing_id: pairing_id.into(),
+            },
+            Selection {
+                match_map_id: id,
+                revision,
+            },
+        ),
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Interpret command syntax as text; pass original OS-native paths through.
@@ -287,14 +379,15 @@ fn main() -> ExitCode {
         (Some("schema"), []) => emit(
             json!({
                 "command": "schema", "status": "ok",
-                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets"],
+                "commands": ["version", "schema", "inspect", "analyze", "plan", "exporter", "evidence", "pair", "targets", "prepare", "status", "resume"],
+                "jobSchema":job::JOB_SCHEMA,
                 "directory": { "schema": DIRECTORY_SCHEMA, "maxBytes": MAX_DIRECTORY_BYTES },
                 "evidenceSchema": EVIDENCE_SCHEMA,
                 "reports": { "inspect": "cs2dak-inspect/1", "analyze": ANALYSIS_SCHEMA },
                 "input": { "format": "cs2df-zip", "maxBytes": max_zip_bytes(),
                     "dem": {"maxBytes": exporter::MAX_DEM_BYTES, "exporterVersion": exporter::EXPORTER_VERSION, "exportSchema": exporter::EXPORTER_SCHEMA} },
                 "exitCodes": { "0": "complete", "2": "bad_arguments_or_input",
-                    "3": "review_or_requested_full_but_partial", "4": "retryable_failure", "6": "internal_or_output_error" },
+                    "3": "review_or_requested_full_but_partial", "4": "retryable_failure", "5": "integrity_rejection", "6": "internal_or_output_error" },
             }),
             0,
         ),
@@ -312,6 +405,29 @@ fn main() -> ExitCode {
         },
         (Some("pair"), _) => emit(Problem::argument("pair"), 2),
         (Some("targets"), _) => emit(Problem::argument("targets"), 2),
+        (Some("prepare"), args) => prepare_command(args),
+        (Some(command @ ("resume" | "status")), [id, flag, root]) if flag == "--job-root" => {
+            let command = if command == "resume" {
+                "resume"
+            } else {
+                "status"
+            };
+            let Some(id) = id.to_str() else {
+                return emit(Problem::argument(command), 2);
+            };
+            job_result(
+                command,
+                JobStore::open(Path::new(root)).and_then(|store| store.resume(id)),
+            )
+        }
+        (Some(command @ ("resume" | "status")), _) => emit(
+            Problem::argument(if command == "resume" {
+                "resume"
+            } else {
+                "status"
+            }),
+            2,
+        ),
         (Some("exporter"), [path]) => match verify_exporter(Path::new(path)) {
             Ok(()) => emit(
                 json!({"command": "exporter", "status": "ok",

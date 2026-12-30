@@ -63,6 +63,7 @@ jobs:
           cargo fmt --all --check
           cargo test --workspace --locked
           cargo test --test cli --locked -- --ignored
+          cargo test --lib --locked committed_job_reopens_and_detects_mutation -- --ignored
       - name: Verify the official native exporter
         shell: bash
         run: |

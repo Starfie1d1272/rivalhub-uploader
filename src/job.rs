@@ -2,7 +2,10 @@
 use crate::{
     AnalysisResult, AnalysisSession, Request,
     analysis::read_file_bounded,
-    evidence::{PreparedRequest, Target, prepare_request},
+    evidence::{
+        Directory, MAX_DIRECTORY_BYTES, MaterializeError, PreparedRequest, Selection, Target,
+        materialize_session, prepare_request,
+    },
     exporter::{self, ExportError},
     max_zip_bytes,
 };
@@ -28,6 +31,8 @@ pub enum JobError {
     Export(ExportError),
     UntrustedAnalysis,
     InvalidRequest,
+    InvalidDirectory,
+    Materialize(MaterializeError),
     Integrity,
     Storage,
     NotFound,
@@ -43,18 +48,8 @@ pub struct JobBinding {
 
 impl JobBinding {
     fn valid(&self) -> bool {
-        let Some(origin) = self.site_origin.strip_prefix("https://") else {
-            return false;
-        };
-        let (host, port) = origin
-            .split_once(':')
-            .map_or((origin, None), |(h, p)| (h, Some(p)));
-        !host.is_empty()
-            && host.len() <= 253
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-            && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n != 0))
+        crate::auth::Site::parse(&self.site_origin)
+            .is_ok_and(|site| site.origin() == self.site_origin)
             && self.pairing_id.len() == 36
             && self.pairing_id.as_bytes().iter().enumerate().all(|(i, b)| {
                 if [8, 13, 18, 23].contains(&i) {
@@ -77,18 +72,18 @@ pub struct JobManifest {
     pub archive_sha256: String,
     pub source_schema_version: String,
     pub source_exporter_version: String,
+    pub archive_exporter_header: String,
     pub archive_bytes: u64,
     pub request_digest: String,
     pub request_bytes: u64,
     pub idempotency_key: String,
 }
 
-#[derive(Debug)]
 pub struct PreparedJob {
     id: String,
     manifest: JobManifest,
     // Keep validated bytes separate from even the public manifest view.
-    body: Vec<u8>,
+    request: PreparedRequest,
     archive: PathBuf,
 }
 
@@ -100,7 +95,10 @@ impl PreparedJob {
         &self.manifest
     }
     pub fn request_body(&self) -> &[u8] {
-        &self.body
+        &self.request.body
+    }
+    pub fn request(&self) -> &PreparedRequest {
+        &self.request
     }
     pub fn archive_path(&self) -> &Path {
         &self.archive
@@ -172,9 +170,25 @@ impl JobStore {
         })
     }
 
+    /// Derive V1 using the one prepared map session, then freeze exact bytes.
+    pub fn freeze(
+        &self,
+        map: PreparedMap,
+        binding: JobBinding,
+        catalog: &Directory,
+        selection: Selection<'_>,
+    ) -> Result<PreparedJob, JobError> {
+        if !binding.valid() {
+            return Err(JobError::InvalidBinding);
+        }
+        let request = materialize_session(map.session(), catalog, selection)
+            .map_err(JobError::Materialize)?;
+        self.commit(map, binding, request)
+    }
+
     /// Persist only a fully trusted analysis and its already frozen V1
     /// request. No payload is regenerated when the job is reopened.
-    pub(crate) fn commit(
+    fn commit(
         &self,
         map: PreparedMap,
         binding: JobBinding,
@@ -201,11 +215,17 @@ impl JobStore {
             .filter(|s| valid_digest(s))
             .ok_or(JobError::UntrustedAnalysis)?;
         let (target, request_source, canonical) = validate_request(&request.body)?;
+        let exporter_header = format!(
+            "{}/{}",
+            provenance
+                .exporter_name
+                .as_deref()
+                .ok_or(JobError::UntrustedAnalysis)?,
+            provenance.exporter_version
+        );
         if request_source.demo != demo
             || request_source.schema != provenance.schema_version
-            || !request_source
-                .exporter
-                .ends_with(&format!("/{}", provenance.exporter_version))
+            || request_source.exporter != exporter_header
             || canonical != request
         {
             return Err(JobError::Integrity);
@@ -229,6 +249,7 @@ impl JobStore {
             archive_sha256: archive_hash,
             source_schema_version: provenance.schema_version.clone(),
             source_exporter_version: provenance.exporter_version.clone(),
+            archive_exporter_header: exporter_header,
             archive_bytes,
             request_digest: request.digest,
             request_bytes: request.body.len() as u64,
@@ -260,10 +281,15 @@ impl JobStore {
         match fs::rename(directory.path(), &final_path) {
             Ok(()) => {
                 sync_directory(&self.root)?;
+                let request = PreparedRequest {
+                    body,
+                    digest: manifest.request_digest.clone(),
+                    idempotency_key: manifest.idempotency_key.clone(),
+                };
                 Ok(PreparedJob {
                     id,
                     manifest,
-                    body,
+                    request,
                     archive: final_path.join("map.zip"),
                 })
             }
@@ -326,9 +352,7 @@ impl JobStore {
             || target.evidence_revision != manifest.evidence_revision
             || source.demo != manifest.demo_sha256
             || source.schema != manifest.source_schema_version
-            || !source
-                .exporter
-                .ends_with(&format!("/{}", manifest.source_exporter_version))
+            || source.exporter != manifest.archive_exporter_header
             || canonical.body != body
             || canonical.digest != manifest.request_digest
             || canonical.idempotency_key != manifest.idempotency_key
@@ -348,6 +372,14 @@ impl JobStore {
             || provenance.declared_demo_sha256.as_deref() != Some(&manifest.demo_sha256)
             || provenance.schema_version != manifest.source_schema_version
             || provenance.exporter_version != manifest.source_exporter_version
+            || format!(
+                "{}/{}",
+                provenance
+                    .exporter_name
+                    .as_deref()
+                    .ok_or(JobError::Integrity)?,
+                provenance.exporter_version
+            ) != manifest.archive_exporter_header
             || archive_bytes.len() as u64 != manifest.archive_bytes
         {
             return Err(JobError::Integrity);
@@ -355,10 +387,35 @@ impl JobStore {
         Ok(PreparedJob {
             id: id.into(),
             manifest,
-            body,
+            request: canonical,
             archive,
         })
     }
+}
+
+/// CLI/desktop entry: bind the actual explicit target and an already
+/// verified active pairing identifier without reading a secret.
+pub fn prepare_file(
+    job_root: &Path,
+    source: &Path,
+    exporter: Option<&Path>,
+    snapshot: &Path,
+    binding: JobBinding,
+    selection: Selection<'_>,
+) -> Result<PreparedJob, JobError> {
+    if !binding.valid() {
+        return Err(JobError::InvalidBinding);
+    }
+    let store = JobStore::open(job_root)?;
+    let bytes =
+        read_file_bounded(snapshot, MAX_DIRECTORY_BYTES).map_err(|_| JobError::InvalidDirectory)?;
+    let catalog: Directory =
+        serde_json::from_slice(&bytes).map_err(|_| JobError::InvalidDirectory)?;
+    let map = match exporter {
+        Some(path) => store.prepare_dem(source, path)?,
+        None => store.prepare_zip(source)?,
+    };
+    store.freeze(map, binding, &catalog, selection)
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -495,58 +552,92 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_root() -> tempfile::TempDir {
+        #[cfg(windows)]
+        return tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+        #[cfg(not(windows))]
+        tempfile::tempdir().unwrap()
+    }
+    fn binding() -> JobBinding {
+        JobBinding {
+            site_origin: "https://example.invalid".into(),
+            pairing_id: "11111111-1111-4111-8111-111111111111".into(),
+        }
+    }
+
+    fn catalog_for(map: &PreparedMap) -> (Directory, Target) {
+        let AnalysisResult::Ok { facts, .. } = map.session().result() else {
+            panic!("expected full map")
+        };
+        let obs = serde_json::to_value(&facts.combat).unwrap();
+        let mut catalog: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/directory-v1.json")).unwrap();
+        let event = &mut catalog["events"][0];
+        let mut lineup = Vec::new();
+        for (index, team_key) in ["teamB", "teamA"].into_iter().enumerate() {
+            let team = &mut event["teams"][index];
+            let players = obs["players"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["team"] == team_key);
+            for (member, player) in team["players"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(players)
+            {
+                member["steamId64"] = player["steamId64"].clone();
+                lineup.push(member.clone());
+            }
+        }
+        let official = &mut event["series"][0]["maps"][0];
+        official["scoreA"] = obs["match"]["teamBScore"].clone();
+        official["scoreB"] = obs["match"]["teamAScore"].clone();
+        official["lineup"] = json!(lineup);
+        let target: Target = serde_json::from_value(official["target"].clone()).unwrap();
+        (serde_json::from_value(catalog).unwrap(), target)
+    }
+
     #[test]
-    #[ignore = "uses the pinned public fixture; the request is a storage-layer test vector"]
+    #[ignore = "supply the pinned public fixture in UPLOADER_PUBLIC_FIXTURE"]
     fn committed_job_reopens_and_detects_mutation() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root();
         let store = JobStore::open(root.path()).unwrap();
         let path = PathBuf::from(std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap());
         let map = store.prepare_zip(&path).unwrap();
-        let AnalysisResult::Ok { report, .. } = map.session().result() else {
-            panic!("expected full map")
+        let (catalog, target) = catalog_for(&map);
+        let selection = || Selection {
+            match_map_id: &target.match_map_id,
+            revision: &target.evidence_revision,
         };
-        let source = report.provenance.as_ref().unwrap();
-        let catalog: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/directory-v1.json")).unwrap();
-        let target: Target =
-            serde_json::from_value(catalog["events"][0]["series"][0]["maps"][0]["target"].clone())
-                .unwrap();
-        let artifact = json!({
-            "contract":{"contractVersion":"rivalhub-demo-evidence/1","semanticProfile":"dak-stable/3"},
-            "target":target,
-            "source":{"demoSha256":source.declared_demo_sha256,"sourceSchemaVersion":source.schema_version,
-                      "exporterVersion":format!("cs2df/{}",source.exporter_version)}
-        });
-        let binding = JobBinding {
-            site_origin: "https://example.invalid".into(),
-            pairing_id: "11111111-1111-4111-8111-111111111111".into(),
-        };
-        let frozen = prepare_request(&target, &artifact).unwrap();
-        let body = frozen.body.clone();
+        let binding = binding();
         let duplicate_map = store.prepare_zip(&path).unwrap();
-        let duplicate_request = prepare_request(&target, &artifact).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let (job, duplicate) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 barrier.wait();
-                store.commit(map, binding.clone(), frozen).unwrap()
+                store
+                    .freeze(map, binding.clone(), &catalog, selection())
+                    .unwrap()
             });
             let second = scope.spawn(|| {
                 barrier.wait();
                 store
-                    .commit(duplicate_map, binding.clone(), duplicate_request)
+                    .freeze(duplicate_map, binding.clone(), &catalog, selection())
                     .unwrap()
             });
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_eq!(job.id(), duplicate.id());
+        assert_eq!(job.request_body(), duplicate.request_body());
+        assert_eq!(job.manifest().archive_exporter_header, "cs2df/3.0.4");
         let id = job.id().to_owned();
-        let archive_sha = job.manifest().archive_sha256.clone();
+        let body = job.request_body().to_vec();
         assert_eq!(
-            archive_sha,
+            job.manifest().archive_sha256,
             "f08227f253fab13466e6f91c83cda5f7578d7313c7936519d6111b6767ae49be"
         );
-        // A fresh process/store has no original analysis session.
         drop(store);
         let reopened = JobStore::open(root.path()).unwrap();
         let restored = reopened.resume_for(&id, &binding).unwrap();
@@ -554,13 +645,12 @@ mod tests {
         assert_eq!(restored.manifest(), job.manifest());
         let other = JobBinding {
             pairing_id: "22222222-2222-4222-8222-222222222222".into(),
-            ..binding.clone()
+            ..binding
         };
         assert!(matches!(
             reopened.resume_for(&id, &other),
             Err(JobError::InvalidBinding)
         ));
-
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 
         let archive = restored.archive_path();
@@ -575,7 +665,7 @@ mod tests {
         fs::write(archive, original).unwrap();
         let request_path = archive.with_file_name("request.json");
         fs::write(&request_path, b"{}").unwrap();
-        assert!(reopened.resume(&id).is_err());
+        assert!(matches!(reopened.resume(&id), Err(JobError::Integrity)));
         fs::write(&request_path, &body).unwrap();
         assert_eq!(reopened.resume(&id).unwrap().request_body(), body);
         let record_path = archive.with_file_name("job.json");
@@ -584,7 +674,6 @@ mod tests {
         fs::write(&record_path, record).unwrap();
         assert!(matches!(reopened.resume(&id), Err(JobError::Integrity)));
 
-        // No unfinished stage can be mistaken for a resumable job.
         let pending = tempfile::Builder::new()
             .prefix(".pending-")
             .tempdir_in(root.path())
@@ -594,5 +683,46 @@ mod tests {
             reopened.resume(pending_name),
             Err(JobError::InvalidId)
         ));
+    }
+
+    #[test]
+    #[ignore = "requires authorized local DEM and official exporter"]
+    fn actual_dem_job_uses_one_owned_export() {
+        let root = test_root();
+        let store = JobStore::open(root.path()).unwrap();
+        let demo = PathBuf::from(std::env::var_os("UPLOADER_REAL_DEM").unwrap());
+        let exporter = PathBuf::from(std::env::var_os("UPLOADER_OFFICIAL_EXPORTER").unwrap());
+        let map = store.prepare_dem(&demo, &exporter).unwrap();
+        let (catalog, target) = catalog_for(&map);
+        let archive = hash_file(&map.directory.path().join("map.zip"), max_zip_bytes()).unwrap();
+        let job = store
+            .freeze(
+                map,
+                binding(),
+                &catalog,
+                Selection {
+                    match_map_id: &target.match_map_id,
+                    revision: &target.evidence_revision,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (&job.manifest().archive_sha256, job.manifest().archive_bytes),
+            (&archive.0, archive.1)
+        );
+        assert_eq!(job.manifest().source_schema_version, "cs2-demo-format/3.2");
+        assert_eq!(job.manifest().source_exporter_version, "6.2.0");
+        assert_eq!(
+            fs::read_dir(job.archive_path().parent().unwrap())
+                .unwrap()
+                .count(),
+            3
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        let reopened = JobStore::open(root.path())
+            .unwrap()
+            .resume(job.id())
+            .unwrap();
+        assert_eq!(reopened.request_body(), job.request_body());
     }
 }
