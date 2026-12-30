@@ -42,12 +42,16 @@ pub struct ArchiveReceipt {
     pub import_id: String,
     pub archive_sha256: String,
     pub byte_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<String>,
 }
 
 /// The durable job must verify the original export, refetch the directory,
 /// and confirm the current receipt/revision before passing this descriptor.
 pub struct ArchiveUpload<'a> {
     pub import_id: &'a str,
+    pub match_map_id: &'a str,
+    pub evidence_revision: &'a str,
     pub demo_sha256: &'a str,
     pub archive_sha256: &'a str,
     pub schema_version: &'a str,
@@ -137,7 +141,7 @@ impl AuthorizedTransport {
     }
 
     pub fn targets(&self) -> Result<serde_json::Value, AuthError> {
-        super::validate_directory(self.wire.events(&self.bearer)?)
+        super::validate_directory(self.wire.events(&self.bearer, true)?)
     }
 
     pub fn post_evidence(
@@ -196,6 +200,7 @@ impl AuthorizedTransport {
         if receipt.import_id != request.import_id
             || receipt.archive_sha256 != request.archive_sha256
             || receipt.byte_size != request.bytes.len() as u64
+            || receipt.precondition.as_deref() != Some("current/1")
         {
             return Err(invalid_receipt());
         }
@@ -277,6 +282,8 @@ fn validate_archive(request: &ArchiveUpload<'_>) -> Result<(), MutationError> {
     if request.bytes.len() > MAX_ARCHIVE_BYTES
         || !request.bytes.starts_with(b"PK\x03\x04")
         || !valid_guid(request.import_id)
+        || !valid_guid(request.match_map_id)
+        || !valid_digest(request.evidence_revision)
         || !valid_digest(request.demo_sha256)
         || !valid_digest(request.archive_sha256)
         || !valid_exporter

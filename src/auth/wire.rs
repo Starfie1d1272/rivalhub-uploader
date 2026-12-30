@@ -184,18 +184,25 @@ impl Wire {
             .header("content-type", "application/zip")
             .header("x-demo-sha256", request.demo_sha256)
             .header("x-archive-sha256", request.archive_sha256)
+            .header("x-archive-current-map", request.match_map_id)
+            .header("x-archive-current-revision", request.evidence_revision)
             .header("x-schema-version", request.schema_version)
             .header("x-exporter-version", request.exporter_version)
             .send(request.bytes)
     }
 
-    pub(super) fn events(&self, token: &str) -> Result<serde_json::Value, AuthError> {
+    pub(super) fn events(
+        &self,
+        token: &str,
+        archive_precondition: bool,
+    ) -> Result<serde_json::Value, AuthError> {
         let response = self
             .agent
-            .get(
-                self.site
-                    .endpoint("/events?seriesDisposition=1&archiveStatus=1"),
-            )
+            .get(self.site.endpoint(if archive_precondition {
+                "/events?seriesDisposition=1&archiveStatus=1&archivePrecondition=1"
+            } else {
+                "/events?seriesDisposition=1&archiveStatus=1"
+            }))
             .header("accept", "application/json")
             .header("authorization", format!("Bearer {token}"))
             .call()

@@ -33,6 +33,7 @@ pub enum PreparationReview {
     CurrentTargetChanged,
     CurrentImportUnknown,
     ArchiveStatusUnknown,
+    ArchivePreconditionUnsupported,
 }
 
 impl JobStore {
@@ -71,8 +72,12 @@ impl JobStore {
         } else {
             (exporter::demo_hash(source).map_err(JobError::Export)?, None)
         };
-        let catalog =
-            Directory::deserialize(client.targets()?).map_err(|_| StateError::Integrity)?;
+        let value = client.targets()?;
+        let guarded = value
+            .get("archivePrecondition")
+            .and_then(serde_json::Value::as_str)
+            == Some("current/1");
+        let catalog = Directory::deserialize(value).map_err(|_| StateError::Integrity)?;
         let CurrentMap::Found {
             target,
             import_id,
@@ -132,6 +137,11 @@ impl JobStore {
                     None => {
                         return Ok(LivePreparation::Review(
                             PreparationReview::ArchiveStatusUnknown,
+                        ));
+                    }
+                    Some(false) if !guarded || !valid_digest(&target.evidence_revision) => {
+                        return Ok(LivePreparation::Review(
+                            PreparationReview::ArchivePreconditionUnsupported,
                         ));
                     }
                     Some(false) => {}

@@ -330,7 +330,7 @@ fn targets_with(wire: &Wire, store: &impl Vault) -> Result<Value, AuthError> {
     if !valid_token(&token) {
         return Err(AuthError::CredentialUnavailable);
     }
-    validate_directory(wire.events(&token)?)
+    validate_directory(wire.events(&token, false)?)
 }
 
 fn validate_directory(value: Value) -> Result<Value, AuthError> {

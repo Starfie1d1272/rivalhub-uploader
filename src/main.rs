@@ -401,7 +401,7 @@ fn prepare_command(args: &[OsString]) -> ExitCode {
             ),
             Ok(LivePreparation::Review(code)) => emit(
                 json!({"command":"prepare","status":"review","code":code,
-                    "retryable":matches!(code, PreparationReview::ArchiveStatusUnknown),
+                    "retryable":matches!(code, PreparationReview::ArchiveStatusUnknown | PreparationReview::ArchivePreconditionUnsupported),
                     "nextAction":"review"}),
                 3,
             ),

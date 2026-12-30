@@ -71,6 +71,7 @@ pub enum FailureCode {
     EvidenceTooLarge,
     ArchiveTooLarge,
     ArchiveStatusUnknown,
+    ArchivePreconditionUnsupported,
     AttemptLimit,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -428,7 +429,9 @@ impl JobState {
                 ArchiveProgress::Blocked { failure, .. }
                     if matches!(
                         failure.code,
-                        FailureCode::ArchiveStatusUnknown | FailureCode::NotFound
+                        FailureCode::ArchiveStatusUnknown
+                            | FailureCode::ArchivePreconditionUnsupported
+                            | FailureCode::NotFound
                     ) =>
                 {
                     "archive_retry"
@@ -454,6 +457,7 @@ fn retry_archive(failure: &Failure, attempts: u8, action: Action) -> bool {
         && matches!(
             failure.code,
             FailureCode::ArchiveStatusUnknown
+                | FailureCode::ArchivePreconditionUnsupported
                 | FailureCode::NotFound
                 | FailureCode::Unauthorized
                 | FailureCode::Forbidden
@@ -799,6 +803,16 @@ impl JobStore {
             locked.save()?;
             return Ok(locked.finish());
         }
+        if !map.archive_precondition_supported
+            || !crate::evidence::valid_digest(&locked.job.manifest.evidence_revision)
+        {
+            locked.state.archive = ArchiveProgress::Blocked {
+                attempts,
+                failure: Failure::local(FailureCode::ArchivePreconditionUnsupported),
+            };
+            locked.save()?;
+            return Ok(locked.finish());
+        }
         let Some(bytes) = locked.job.validated_archive.as_deref() else {
             locked.state.archive = ArchiveProgress::Blocked {
                 attempts,
@@ -816,6 +830,8 @@ impl JobStore {
         locked.save()?;
         match client.put_archive(&ArchiveUpload {
             import_id: &import_id,
+            match_map_id: &locked.job.manifest.match_map_id,
+            evidence_revision: &locked.job.manifest.evidence_revision,
             demo_sha256: &locked.job.manifest.demo_sha256,
             archive_sha256: &locked.job.manifest.archive_sha256,
             schema_version: &locked.job.manifest.source_schema_version,
@@ -861,6 +877,7 @@ struct CurrentReceipt {
     demo_sha256: Option<String>,
     demo_status: String,
     has_archive: Option<bool>,
+    archive_precondition_supported: bool,
 }
 enum Observation {
     Current(CurrentReceipt),
@@ -888,6 +905,10 @@ fn observe(job: &PreparedJob, value: &Value) -> Result<Observation, StateError> 
                 demo_sha256: demo_sha256.map(str::to_owned),
                 demo_status: demo_status.into(),
                 has_archive,
+                archive_precondition_supported: value
+                    .get("archivePrecondition")
+                    .and_then(Value::as_str)
+                    == Some("current/1"),
             }),
             CurrentMap::Missing => Observation::Missing,
             _ => Observation::Changed,
@@ -1119,6 +1140,7 @@ mod tests {
             import_id: import.into(),
             archive_sha256: "0".repeat(64),
             byte_size: locked.job.manifest.archive_bytes,
+            precondition: Some("current/1".into()),
         };
         locked.state.archive = ArchiveProgress::Verified {
             receipt: receipt.clone(),

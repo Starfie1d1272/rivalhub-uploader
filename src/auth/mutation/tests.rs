@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 const ACTIVE: &str = "10000000-0000-4000-8000-000000000008";
 const MAP: &str = "10000000-0000-4000-8000-000000000004";
 const IMPORT: &str = "10000000-0000-4000-8000-000000000099";
+const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const BEARER: &str = "local-mutation-synthetic-bearer";
 const FIXTURE_ZIP: &[u8] =
     b"PK\x03\x04only mock bytes; validated ZIP supplied by the durable integration";
@@ -66,14 +67,17 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     fn directory(r: &Request, raw: bool, archive: Option<bool>) -> Value {
         assert_eq!(
             r.line,
-            "GET /api/integrations/dak/events?seriesDisposition=1&archiveStatus=1 HTTP/1.1"
+            "GET /api/integrations/dak/events?seriesDisposition=1&archiveStatus=1&archivePrecondition=1 HTTP/1.1"
         );
         assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
         assert!(r.body.is_empty());
         let mut value: Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/directory-v1.json"))
                 .unwrap();
+        value["archivePrecondition"] = json!("current/1");
         let map = value.pointer_mut(TARGET).unwrap();
+        map["target"]["evidenceRevision"] = json!(REVISION);
+        map["evidenceRevision"] = json!(REVISION);
         let inspected = crate::inspect(&source()).unwrap();
         map["importId"] = json!(IMPORT);
         map["demoSha256"] = if raw {
@@ -105,7 +109,17 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
                 .push(same_hash);
             (200, "", d)
         },
+        |_, r| {
+            let mut d = directory(&r, false, Some(false));
+            d.as_object_mut().unwrap().remove("archivePrecondition");
+            (200, "", d)
+        },
         |_, r| (200, "", directory(&r, false, Some(false))),
+        |_, r| {
+            let mut d = directory(&r, false, Some(false));
+            d.as_object_mut().unwrap().remove("archivePrecondition");
+            (200, "", d)
+        },
         |_, r| (200, "", directory(&r, false, Some(false))),
         |_, r| {
             assert_eq!(
@@ -114,6 +128,8 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
             );
             assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
             assert_eq!(r.headers["content-type"], "application/zip");
+            assert_eq!(r.headers["x-archive-current-map"], MAP);
+            assert_eq!(r.headers["x-archive-current-revision"], REVISION);
             assert!(!r.headers.contains_key("idempotency-key"));
             assert_eq!(r.body, std::fs::read(source()).unwrap());
             let digest = fingerprint(&r.body);
@@ -135,7 +151,7 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
             (
                 200,
                 "",
-                json!({"status":"stored","importId":IMPORT,"archiveSha256":digest,"byteSize":r.body.len()}),
+                json!({"status":"stored","importId":IMPORT,"archiveSha256":digest,"byteSize":r.body.len(),"precondition":"current/1"}),
             )
         },
         |_, r| (200, "", directory(&r, false, Some(false))),
@@ -153,7 +169,7 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
     std::fs::write(&raw, RAW).unwrap();
     let selection = || crate::evidence::Selection {
         match_map_id: MAP,
-        revision: "fixture-revision-1",
+        revision: REVISION,
     };
 
     // A nonexistent exporter proves the fast path does not verify or launch it.
@@ -180,6 +196,12 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
             .unwrap(),
         LivePreparation::Review(PreparationReview::CurrentTargetChanged)
     ));
+    assert!(matches!(
+        store
+            .prepare_authorized(&source(), None, &client, selection())
+            .unwrap(),
+        LivePreparation::Review(PreparationReview::ArchivePreconditionUnsupported)
+    ));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 
     let LivePreparation::Prepared(job) = store
@@ -199,6 +221,16 @@ fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
         initial.evidence,
         EvidenceProgress::Observed { .. }
     ));
+    let blocked = store
+        .execute_authorized(&id, &client, Action::ArchiveRetry, |_| {
+            panic!("old server must not authorize any write")
+        })
+        .unwrap()
+        .1;
+    assert!(
+        matches!(blocked.archive, ArchiveProgress::Blocked { failure, attempts: 0 }
+        if failure.code == crate::job::state::FailureCode::ArchivePreconditionUnsupported)
+    );
     let upload = store
         .execute_authorized(&id, &client, Action::ArchiveRetry, |binding| {
             assert_eq!(binding.pairing_id, ACTIVE);
@@ -265,6 +297,8 @@ fn exact_request_and_archive_upload_use_authorized_scope_on_real_loopback() {
             );
             assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
             assert_eq!(r.headers["content-type"], "application/zip");
+            assert_eq!(r.headers["x-archive-current-map"], MAP);
+            assert_eq!(r.headers["x-archive-current-revision"], REVISION);
             assert_eq!(r.headers["x-demo-sha256"], source_hash());
             assert_eq!(r.headers["x-archive-sha256"], fingerprint(FIXTURE_ZIP));
             assert_eq!(r.headers["x-schema-version"], "cs2-demo-format/3.2");
@@ -274,8 +308,23 @@ fn exact_request_and_archive_upload_use_authorized_scope_on_real_loopback() {
                 200,
                 "",
                 json!({"status":"already_stored","importId":IMPORT,
+                "archiveSha256":fingerprint(FIXTURE_ZIP),"byteSize":FIXTURE_ZIP.len(),"precondition":"current/1"}),
+            )
+        },
+        |_, r| {
+            assert_eq!(r.headers["x-archive-current-map"], MAP);
+            assert_eq!(r.headers["x-archive-current-revision"], REVISION);
+            (
+                200,
+                "",
+                json!({"status":"stored","importId":IMPORT,
                 "archiveSha256":fingerprint(FIXTURE_ZIP),"byteSize":FIXTURE_ZIP.len()}),
             )
+        },
+        |_, r| {
+            assert_eq!(r.headers["x-archive-current-map"], MAP);
+            assert_eq!(r.headers["x-archive-current-revision"], REVISION);
+            (409, "", json!({"error":{"code":"CONTENT_CONFLICT"}}))
         },
     ]);
     let client = bound(site.clone());
@@ -296,6 +345,8 @@ fn exact_request_and_archive_upload_use_authorized_scope_on_real_loopback() {
     let zip = fingerprint(FIXTURE_ZIP);
     let mut archive = ArchiveUpload {
         import_id: &receipt.import_id,
+        match_map_id: MAP,
+        evidence_revision: REVISION,
         demo_sha256: &demo,
         archive_sha256: &zip,
         schema_version: "cs2-demo-format/3.2",
@@ -311,6 +362,21 @@ fn exact_request_and_archive_upload_use_authorized_scope_on_real_loopback() {
         client.put_archive(&archive).unwrap().status,
         ArchiveStatus::AlreadyStored
     );
+    assert!(matches!(
+        client.put_archive(&archive),
+        Err(MutationError::Unconfirmed {
+            reason: UnconfirmedReason::InvalidReceipt,
+            ..
+        })
+    ));
+    assert!(matches!(
+        client.put_archive(&archive),
+        Err(MutationError::Rejected {
+            code: RejectionCode::ContentConflict,
+            http_status: 409,
+            ..
+        })
+    ));
     worker.join().unwrap();
 }
 
