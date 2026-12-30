@@ -48,6 +48,193 @@ fn bound(site: Site) -> AuthorizedTransport {
     AuthorizedTransport::isolated_with(site, &vault).unwrap()
 }
 
+#[test]
+#[ignore = "uses the pinned public map ZIP and a loopback HTTP site"]
+fn live_prepare_existing_import_skips_evidence_and_preserves_archive_lineage() {
+    use crate::job::{
+        JobStore, LivePreparation, PreparationReview,
+        state::{Action, ArchiveProgress, CurrentEvidence, EvidenceProgress},
+        tests::test_root,
+    };
+    use std::path::PathBuf;
+
+    const RAW: &[u8] = b"raw input used only to prove the hash-only fast path";
+    const TARGET: &str = "/events/0/series/0/maps/0";
+    fn source() -> PathBuf {
+        std::env::var_os("UPLOADER_PUBLIC_FIXTURE").unwrap().into()
+    }
+    fn directory(r: &Request, raw: bool, archive: Option<bool>) -> Value {
+        assert_eq!(
+            r.line,
+            "GET /api/integrations/dak/events?seriesDisposition=1&archiveStatus=1 HTTP/1.1"
+        );
+        assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+        assert!(r.body.is_empty());
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/directory-v1.json"))
+                .unwrap();
+        let map = value.pointer_mut(TARGET).unwrap();
+        let inspected = crate::inspect(&source()).unwrap();
+        map["importId"] = json!(IMPORT);
+        map["demoSha256"] = if raw {
+            json!(fingerprint(RAW))
+        } else {
+            json!(inspected.provenance.unwrap().declared_demo_sha256.unwrap())
+        };
+        map["demoStatus"] = json!("synced");
+        if let Some(archive) = archive {
+            map["hasArchive"] = json!(archive);
+        } else {
+            map.as_object_mut().unwrap().remove("hasArchive");
+        }
+        value
+    }
+    let (site, worker) = site_server(vec![
+        |_, r| (200, "", directory(&r, true, Some(true))),
+        |_, r| (200, "", directory(&r, false, Some(true))),
+        |_, r| (200, "", directory(&r, false, None)),
+        |_, r| {
+            let mut d = directory(&r, false, Some(false));
+            let mut same_hash = d.pointer(TARGET).unwrap().clone();
+            let other = "10000000-0000-4000-8000-000000000011";
+            same_hash["id"] = json!(other);
+            same_hash["target"]["matchMapId"] = json!(other);
+            d["events"][0]["series"][0]["maps"]
+                .as_array_mut()
+                .unwrap()
+                .push(same_hash);
+            (200, "", d)
+        },
+        |_, r| (200, "", directory(&r, false, Some(false))),
+        |_, r| (200, "", directory(&r, false, Some(false))),
+        |_, r| {
+            assert_eq!(
+                r.line,
+                format!("PUT /api/integrations/dak/imports/{IMPORT}/archive HTTP/1.1")
+            );
+            assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));
+            assert_eq!(r.headers["content-type"], "application/zip");
+            assert!(!r.headers.contains_key("idempotency-key"));
+            assert_eq!(r.body, std::fs::read(source()).unwrap());
+            let digest = fingerprint(&r.body);
+            assert_eq!(r.headers["x-archive-sha256"], digest);
+            let provenance = crate::inspect(&source()).unwrap().provenance.unwrap();
+            assert_eq!(
+                r.headers["x-demo-sha256"],
+                provenance.declared_demo_sha256.unwrap()
+            );
+            assert_eq!(r.headers["x-schema-version"], provenance.schema_version);
+            assert_eq!(
+                r.headers["x-exporter-version"],
+                format!(
+                    "{}/{}",
+                    provenance.exporter_name.unwrap(),
+                    provenance.exporter_version
+                )
+            );
+            (
+                200,
+                "",
+                json!({"status":"stored","importId":IMPORT,"archiveSha256":digest,"byteSize":r.body.len()}),
+            )
+        },
+        |_, r| (200, "", directory(&r, false, Some(false))),
+        |_, r| {
+            let mut d = directory(&r, false, Some(false));
+            d.pointer_mut(TARGET).unwrap()["importId"] = json!(ACTIVE);
+            (200, "", d)
+        },
+    ]);
+    let client = bound(site);
+    let root = test_root();
+    let store = JobStore::open(root.path()).unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let raw = source_dir.path().join("sample.dem");
+    std::fs::write(&raw, RAW).unwrap();
+    let selection = || crate::evidence::Selection {
+        match_map_id: MAP,
+        revision: "fixture-revision-1",
+    };
+
+    // A nonexistent exporter proves the fast path does not verify or launch it.
+    assert!(
+        matches!(store.prepare_authorized(&raw, Some(&raw.with_extension("missing-exe")),
+        &client, selection()).unwrap(),
+        LivePreparation::Existing { synced: true, import_id, .. } if import_id == IMPORT)
+    );
+    assert!(matches!(
+        store
+            .prepare_authorized(&source(), None, &client, selection())
+            .unwrap(),
+        LivePreparation::Existing { synced: true, .. }
+    ));
+    assert!(matches!(
+        store
+            .prepare_authorized(&source(), None, &client, selection())
+            .unwrap(),
+        LivePreparation::Review(PreparationReview::ArchiveStatusUnknown)
+    ));
+    assert!(matches!(
+        store
+            .prepare_authorized(&source(), None, &client, selection())
+            .unwrap(),
+        LivePreparation::Review(PreparationReview::CurrentTargetChanged)
+    ));
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+    let LivePreparation::Prepared(job) = store
+        .prepare_authorized(&source(), None, &client, selection())
+        .unwrap()
+    else {
+        panic!("existing import must produce an archive-only job")
+    };
+    assert!(job.manifest().request_digest.is_none());
+    assert!(job.manifest().idempotency_key.is_none());
+    assert!(job.request().is_none());
+    assert!(!job.archive_path().with_file_name("request.json").exists());
+    let id = job.id().to_owned();
+    drop(job);
+    let (_, initial) = store.status(&id).unwrap();
+    assert!(matches!(
+        initial.evidence,
+        EvidenceProgress::Observed { .. }
+    ));
+    let upload = store
+        .execute_authorized(&id, &client, Action::ArchiveRetry, |binding| {
+            assert_eq!(binding.pairing_id, ACTIVE);
+            Ok(())
+        })
+        .unwrap()
+        .1;
+    assert_eq!(upload.execution_exit(), 0);
+    assert!(matches!(
+        upload.evidence,
+        EvidenceProgress::Observed {
+            current: CurrentEvidence::Synced,
+            ..
+        }
+    ));
+    assert!(matches!(upload.archive, ArchiveProgress::Verified { .. }));
+
+    // Reopening the same job does not lose known archive bytes/receipt, and a
+    // later replacement import is not allowed to borrow that receipt.
+    let _ = store
+        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .unwrap();
+    let (_, changed) = store
+        .execute_authorized(&id, &client, Action::Resume, |_| panic!("never writes"))
+        .unwrap();
+    assert!(matches!(
+        changed.evidence,
+        EvidenceProgress::Observed {
+            current: CurrentEvidence::Changed,
+            ..
+        }
+    ));
+    assert_eq!(changed.execution_exit(), 3);
+    worker.join().unwrap();
+}
+
 fn assert_evidence(r: &Request) {
     assert_eq!(r.line, "POST /api/integrations/dak/evidence HTTP/1.1");
     assert_eq!(r.headers["authorization"], format!("Bearer {BEARER}"));

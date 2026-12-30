@@ -65,6 +65,7 @@ jobs:
           cargo test --test cli --locked -- --ignored
           cargo test --lib --locked committed_job_reopens_and_detects_mutation -- --ignored
           cargo test --lib --locked durable_state_reopens_pending_and_validates_receipt_lineage -- --ignored
+          cargo test --lib --locked live_prepare_existing_import -- --ignored
       - name: Verify the official native exporter
         shell: bash
         run: |

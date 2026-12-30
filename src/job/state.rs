@@ -5,7 +5,7 @@ use crate::{
         self, ArchiveReceipt, ArchiveUpload, AuthError, AuthorizedTransport, EvidenceReceipt,
         EvidenceStatus, MutationError, RejectionCode, Site, UnconfirmedReason,
     },
-    evidence::{Target, valid_digest, valid_guid},
+    evidence::{CurrentMap, Directory, Selection, valid_guid},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,6 +218,10 @@ pub enum EvidenceProgress {
         receipt: StoredEvidence,
         current: CurrentEvidence,
     },
+    Observed {
+        import_id: String,
+        current: CurrentEvidence,
+    },
     Review {
         failure: Failure,
     },
@@ -243,6 +247,7 @@ pub enum ArchiveProgress {
         receipt: ArchiveReceipt,
     },
     PresentUnknown,
+    PresentOnSite,
     Blocked {
         attempts: u8,
         failure: Failure,
@@ -262,7 +267,13 @@ impl JobState {
         Self {
             schema: STATE_SCHEMA.into(),
             job_id: job.id.clone(),
-            evidence: EvidenceProgress::Prepared,
+            evidence: match &job.manifest.existing_import {
+                Some(import) => EvidenceProgress::Observed {
+                    import_id: import.import_id.clone(),
+                    current: CurrentEvidence::Unconfirmed,
+                },
+                None => EvidenceProgress::Prepared,
+            },
             archive: ArchiveProgress::NotStarted,
         }
     }
@@ -270,8 +281,26 @@ impl JobState {
         if self.schema != STATE_SCHEMA || self.job_id != job.id {
             return false;
         }
+        if job.manifest.existing_import.is_some()
+            != matches!(self.evidence, EvidenceProgress::Observed { .. })
+        {
+            return false;
+        }
         let known = match &self.evidence {
-            EvidenceProgress::Received { receipt, .. } if receipt.valid_for(job) => Some(receipt),
+            EvidenceProgress::Received { receipt, .. } if receipt.valid_for(job) => {
+                Some(receipt.import_id.as_str())
+            }
+            EvidenceProgress::Observed { import_id, .. } => {
+                if job
+                    .manifest
+                    .existing_import
+                    .as_ref()
+                    .is_none_or(|i| i.import_id != *import_id)
+                {
+                    return false;
+                }
+                Some(import_id.as_str())
+            }
             EvidenceProgress::Received { .. } => return false,
             EvidenceProgress::AwaitingReceipt { attempts, .. }
                 if !(1..=MAX_ATTEMPTS).contains(attempts) =>
@@ -292,10 +321,11 @@ impl JobState {
                 known.is_some() && *attempts <= MAX_ATTEMPTS
             }
             ArchiveProgress::Verified { receipt } => {
-                known.is_some_and(|e| e.import_id == receipt.import_id)
+                known == Some(receipt.import_id.as_str())
                     && receipt.archive_sha256 == job.manifest.archive_sha256
                     && receipt.byte_size == job.manifest.archive_bytes
             }
+            ArchiveProgress::PresentOnSite => job.manifest.existing_import.is_some(),
             _ => known.is_some(),
         }
     }
@@ -358,15 +388,28 @@ impl JobState {
             EvidenceProgress::Review { .. } => "review",
             EvidenceProgress::Rejected { attempts, .. } if *attempts >= MAX_ATTEMPTS => "review",
             EvidenceProgress::Rejected { failure, .. } => failure_action(failure),
+            EvidenceProgress::Observed {
+                current: CurrentEvidence::Unconfirmed,
+                ..
+            } if matches!(self.archive, ArchiveProgress::NotStarted) => "archive_retry",
             EvidenceProgress::Received {
+                current: CurrentEvidence::Unconfirmed,
+                ..
+            }
+            | EvidenceProgress::Observed {
                 current: CurrentEvidence::Unconfirmed,
                 ..
             } => "resume",
             EvidenceProgress::Received {
                 current: CurrentEvidence::Changed,
                 ..
+            }
+            | EvidenceProgress::Observed {
+                current: CurrentEvidence::Changed,
+                ..
             } => "review",
-            EvidenceProgress::Received { current, .. } => match &self.archive {
+            EvidenceProgress::Received { current, .. }
+            | EvidenceProgress::Observed { current, .. } => match &self.archive {
                 ArchiveProgress::NotStarted => "resume",
                 ArchiveProgress::AwaitingReceipt { last_failure, .. }
                     if last_failure.as_ref().is_some_and(Failure::waits) =>
@@ -374,10 +417,12 @@ impl JobState {
                     "wait"
                 }
                 ArchiveProgress::AwaitingReceipt { .. } => "resume",
-                ArchiveProgress::Verified { .. } if *current == CurrentEvidence::Synced => {
+                ArchiveProgress::Verified { .. } | ArchiveProgress::PresentOnSite
+                    if *current == CurrentEvidence::Synced =>
+                {
                     "complete"
                 }
-                ArchiveProgress::Verified { .. } => "review",
+                ArchiveProgress::Verified { .. } | ArchiveProgress::PresentOnSite => "review",
                 ArchiveProgress::PresentUnknown => "archive_retry",
                 ArchiveProgress::Blocked { attempts, .. } if *attempts >= MAX_ATTEMPTS => "review",
                 ArchiveProgress::Blocked { failure, .. }
@@ -520,13 +565,26 @@ impl JobStore {
         action: Action,
     ) -> Result<(PreparedJob, JobState), StateError> {
         let client = AuthorizedTransport::isolated(site.clone())?;
+        self.execute_authorized(id, &client, action, |binding| check_binding(&site, binding))
+    }
+
+    pub(crate) fn execute_authorized(
+        &self,
+        id: &str,
+        client: &AuthorizedTransport,
+        action: Action,
+        check_binding: impl Fn(&JobBinding) -> Result<(), StateError>,
+    ) -> Result<(PreparedJob, JobState), StateError> {
         let binding = JobBinding {
             site_origin: client.binding().origin.clone(),
             pairing_id: client.binding().pairing_id.clone(),
         };
         let mut locked = self.lock_for_state(id, &binding)?;
         if action == Action::ArchiveRetry
-            && !matches!(&locked.state.evidence, EvidenceProgress::Received { .. })
+            && !matches!(
+                &locked.state.evidence,
+                EvidenceProgress::Received { .. } | EvidenceProgress::Observed { .. }
+            )
         {
             return Err(StateError::NoReceipt);
         }
@@ -540,13 +598,22 @@ impl JobStore {
             ) => return Err(StateError::UseResume),
             _ => {}
         }
-        if matches!(&locked.state.evidence, EvidenceProgress::Review { .. })
-            || matches!(&locked.state.evidence, EvidenceProgress::Rejected { attempts, failure } if !retry_evidence(failure, *attempts, action))
+        if matches!(
+            &locked.state.evidence,
+            EvidenceProgress::Review { .. }
+                | EvidenceProgress::Observed {
+                    current: CurrentEvidence::Changed,
+                    ..
+                }
+        ) || matches!(&locked.state.evidence, EvidenceProgress::Rejected { attempts, failure } if !retry_evidence(failure, *attempts, action))
         {
             return Ok(locked.finish());
         }
         let mut observed = observe(&locked.job, &client.targets()?)?;
-        if !matches!(&locked.state.evidence, EvidenceProgress::Received { .. }) {
+        if !matches!(
+            &locked.state.evidence,
+            EvidenceProgress::Received { .. } | EvidenceProgress::Observed { .. }
+        ) {
             if let EvidenceProgress::AwaitingReceipt {
                 last_failure: Some(f),
                 ..
@@ -602,7 +669,8 @@ impl JobStore {
             {
                 return Ok(locked.finish());
             }
-            if locked.job.request.body.len() > crate::evidence::MAX_EVIDENCE_BYTES {
+            let request = locked.job.request.as_ref().ok_or(StateError::Integrity)?;
+            if request.body.len() > crate::evidence::MAX_EVIDENCE_BYTES {
                 locked.state.evidence = EvidenceProgress::Rejected {
                     attempts,
                     failure: Failure::local(FailureCode::EvidenceTooLarge),
@@ -610,7 +678,7 @@ impl JobStore {
                 locked.save()?;
                 return Ok(locked.finish());
             }
-            check_binding(&site, &binding)?;
+            check_binding(&binding)?;
             let prior_uncertain = matches!(
                 &locked.state.evidence,
                 EvidenceProgress::AwaitingReceipt { .. }
@@ -621,7 +689,7 @@ impl JobStore {
                 last_failure: None,
             };
             locked.save()?;
-            match client.post_evidence(&locked.job.request) {
+            match client.post_evidence(request) {
                 Ok(receipt) => {
                     let record = StoredEvidence::record(receipt);
                     if !record.valid_for(&locked.job) {
@@ -659,10 +727,12 @@ impl JobStore {
                 }
             }
         }
-        let EvidenceProgress::Received { receipt, current } = &mut locked.state.evidence else {
-            unreachable!()
+        let archive_only = locked.job.manifest.existing_import.is_some();
+        let (import_id, current) = match &mut locked.state.evidence {
+            EvidenceProgress::Received { receipt, current } => (receipt.import_id.clone(), current),
+            EvidenceProgress::Observed { import_id, current } => (import_id.clone(), current),
+            _ => return Err(StateError::Integrity),
         };
-        let import_id = receipt.import_id.clone();
         let receipt_current = reconcile(&locked.job, &import_id, &observed);
         if *current != receipt_current {
             *current = receipt_current;
@@ -696,6 +766,19 @@ impl JobStore {
             }
             _ => return Ok(locked.finish()),
         };
+        if archive_only && map.has_archive != Some(false) {
+            locked.state.archive = if map.has_archive == Some(true) {
+                // Presence is not an acknowledgement of these exact bytes.
+                ArchiveProgress::PresentOnSite
+            } else {
+                ArchiveProgress::Blocked {
+                    attempts,
+                    failure: Failure::local(FailureCode::ArchiveStatusUnknown),
+                }
+            };
+            locked.save()?;
+            return Ok(locked.finish());
+        }
         if attempts == 0 && map.has_archive != Some(false) && action != Action::ArchiveRetry {
             locked.state.archive = if map.has_archive == Some(true) {
                 ArchiveProgress::PresentUnknown
@@ -724,7 +807,7 @@ impl JobStore {
             locked.save()?;
             return Ok(locked.finish());
         };
-        check_binding(&site, &binding)?;
+        check_binding(&binding)?;
         let attempts = attempts + 1;
         locked.state.archive = ArchiveProgress::AwaitingReceipt {
             attempts,
@@ -773,21 +856,6 @@ fn check_binding(site: &Site, binding: &JobBinding) -> Result<(), StateError> {
     }
     Ok(())
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CurrentMap {
-    id: String,
-    map_name: String,
-    evidence_revision: String,
-    target: Target,
-    completed_at: Option<String>,
-    score_a: Option<u32>,
-    score_b: Option<u32>,
-    import_id: Option<String>,
-    demo_sha256: Option<String>,
-    demo_status: String,
-    has_archive: Option<bool>,
-}
 struct CurrentReceipt {
     import_id: Option<String>,
     demo_sha256: Option<String>,
@@ -800,59 +868,31 @@ enum Observation {
     Changed,
 }
 fn observe(job: &PreparedJob, value: &Value) -> Result<Observation, StateError> {
-    let frozen: Value =
-        serde_json::from_slice(job.request_body()).map_err(|_| StateError::Integrity)?;
-    let target: Target =
-        serde_json::from_value(frozen.get("target").cloned().ok_or(StateError::Integrity)?)
-            .map_err(|_| StateError::Integrity)?;
-    let mut matches = Vec::new();
-    let events = value
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or(StateError::Integrity)?;
-    for event in events {
-        let series = event
-            .get("series")
-            .and_then(Value::as_array)
-            .ok_or(StateError::Integrity)?;
-        for series in series {
-            let maps = series
-                .get("maps")
-                .and_then(Value::as_array)
-                .ok_or(StateError::Integrity)?;
-            for map in maps {
-                if map.get("id").and_then(Value::as_str) == Some(job.manifest.match_map_id.as_str())
-                {
-                    matches.push(map);
-                }
-            }
-        }
-    }
-    let row = match matches.as_slice() {
-        [] => return Ok(Observation::Missing),
-        [row] => *row,
-        _ => return Ok(Observation::Changed),
-    };
-    let row: CurrentMap = serde_json::from_value(row.clone()).map_err(|_| StateError::Integrity)?;
-    if row.id != target.match_map_id
-        || row.target != target
-        || row.evidence_revision != job.manifest.evidence_revision
-        || row.map_name != target.expected_map_name
-        || row.completed_at.as_deref().is_none_or(str::is_empty)
-        || row.score_a.is_none()
-        || row.score_b.is_none()
-        || row.import_id.as_deref().is_some_and(|s| !valid_guid(s))
-        || row.demo_sha256.as_deref().is_some_and(|s| !valid_digest(s))
-        || row.import_id.is_some() != row.demo_sha256.is_some()
-    {
-        return Ok(Observation::Changed);
-    }
-    Ok(Observation::Current(CurrentReceipt {
-        import_id: row.import_id,
-        demo_sha256: row.demo_sha256,
-        demo_status: row.demo_status,
-        has_archive: row.has_archive,
-    }))
+    let directory = Directory::deserialize(value).map_err(|_| StateError::Integrity)?;
+    Ok(
+        match directory.current_map(
+            Selection {
+                match_map_id: &job.manifest.match_map_id,
+                revision: &job.manifest.evidence_revision,
+            },
+            &job.manifest.demo_sha256,
+        ) {
+            CurrentMap::Found {
+                target,
+                import_id,
+                demo_sha256,
+                demo_status,
+                has_archive,
+            } if *target == job.target => Observation::Current(CurrentReceipt {
+                import_id: import_id.map(str::to_owned),
+                demo_sha256: demo_sha256.map(str::to_owned),
+                demo_status: demo_status.into(),
+                has_archive,
+            }),
+            CurrentMap::Missing => Observation::Missing,
+            _ => Observation::Changed,
+        },
+    )
 }
 
 fn can_post(observed: &Observation) -> bool {
@@ -997,11 +1037,14 @@ mod tests {
         locked.save().unwrap();
         let map = serde_json::json!({
             "id":target.match_map_id, "mapName":target.expected_map_name,
-            "evidenceRevision":target.evidence_revision,"target":target,
+            "evidenceRevision":target.evidence_revision,"target":target,"order":target.map_order,
             "completedAt":"2026-06-20T13:00:00Z","scoreA":10,"scoreB":13,
             "importId":null,"demoSha256":null,"demoStatus":"finished_pending_demo","hasArchive":false
         });
-        let mut directory = serde_json::json!({"events":[{"series":[{"maps":[map]}]}]});
+        let mut directory = serde_json::json!({"contractVersion":crate::evidence::DIRECTORY_SCHEMA,
+            "events":[{"seasonId":target.season_id,"teams":[],"series":[{"id":target.match_id,
+                "stageKey":target.stage_key,"entryAId":target.entry_a_id,"entryBId":target.entry_b_id,
+                "status":"finished","maps":[map]}]}]});
         assert!(can_post(&observe(&locked.job, &directory).unwrap()));
         let row = &mut directory["events"][0]["series"][0]["maps"][0];
         let import = "12345678-1234-4123-8123-123456789abc";

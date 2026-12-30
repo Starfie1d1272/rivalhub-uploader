@@ -1,4 +1,6 @@
 //! Local, immutable prepared jobs. No credentials or network writes.
+mod existing;
+pub use existing::{LivePreparation, PreparationReview};
 pub mod state;
 use crate::{
     AnalysisResult, AnalysisSession, Request,
@@ -64,6 +66,13 @@ impl JobBinding {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExistingImport {
+    pub target: Target,
+    pub import_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobManifest {
     pub schema: String,
     pub binding: JobBinding,
@@ -75,16 +84,22 @@ pub struct JobManifest {
     pub source_exporter_version: String,
     pub archive_exporter_header: String,
     pub archive_bytes: u64,
-    pub request_digest: String,
-    pub request_bytes: u64,
-    pub idempotency_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_import: Option<ExistingImport>,
 }
 
 pub struct PreparedJob {
     id: String,
     manifest: JobManifest,
     // Keep validated bytes separate from even the public manifest view.
-    request: PreparedRequest,
+    request: Option<PreparedRequest>,
+    target: Target,
     archive: PathBuf,
     validated_archive: Option<Vec<u8>>,
 }
@@ -97,10 +112,10 @@ impl PreparedJob {
         &self.manifest
     }
     pub fn request_body(&self) -> &[u8] {
-        &self.request.body
+        self.request.as_ref().map_or(&[], |r| &r.body)
     }
-    pub fn request(&self) -> &PreparedRequest {
-        &self.request
+    pub fn request(&self) -> Option<&PreparedRequest> {
+        self.request.as_ref()
     }
     pub fn archive_path(&self) -> &Path {
         &self.archive
@@ -154,6 +169,10 @@ impl JobStore {
 
     pub fn prepare_zip(&self, path: &Path) -> Result<PreparedMap, JobError> {
         let bytes = read_file_bounded(path, max_zip_bytes()).map_err(JobError::Input)?;
+        self.prepare_zip_bytes(bytes)
+    }
+
+    fn prepare_zip_bytes(&self, bytes: Vec<u8>) -> Result<PreparedMap, JobError> {
         let directory = tempfile::Builder::new()
             .prefix(".pending-")
             .tempdir_in(&self.root)
@@ -245,33 +264,37 @@ impl JobStore {
         let manifest = JobManifest {
             schema: JOB_SCHEMA.into(),
             binding,
-            match_map_id: target.match_map_id,
-            evidence_revision: target.evidence_revision,
+            match_map_id: target.match_map_id.clone(),
+            evidence_revision: target.evidence_revision.clone(),
             demo_sha256: demo.into(),
             archive_sha256: archive_hash,
             source_schema_version: provenance.schema_version.clone(),
             source_exporter_version: provenance.exporter_version.clone(),
             archive_exporter_header: exporter_header,
             archive_bytes,
-            request_digest: request.digest,
-            request_bytes: request.body.len() as u64,
-            idempotency_key: request.idempotency_key,
+            request_digest: Some(request.digest.clone()),
+            request_bytes: Some(request.body.len() as u64),
+            idempotency_key: Some(request.idempotency_key.clone()),
+            existing_import: None,
         };
-        self.publish(map.directory, manifest, request.body)
+        self.publish(map.directory, manifest, target, Some(request))
     }
 
     fn publish(
         &self,
         directory: tempfile::TempDir,
         manifest: JobManifest,
-        body: Vec<u8>,
+        target: Target,
+        request: Option<PreparedRequest>,
     ) -> Result<PreparedJob, JobError> {
         let bytes = serde_json::to_vec(&manifest).map_err(|_| JobError::Integrity)?;
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(JobError::InvalidRequest);
         }
         let id = hash(&bytes);
-        write_new(&directory.path().join("request.json"), &body)?;
+        if let Some(r) = &request {
+            write_new(&directory.path().join("request.json"), &r.body)?;
+        }
         write_new(&directory.path().join("job.json"), &bytes)?;
         sync_directory(directory.path())?;
         let final_path = self.root.join(&id);
@@ -283,15 +306,11 @@ impl JobStore {
         match fs::rename(directory.path(), &final_path) {
             Ok(()) => {
                 sync_directory(&self.root)?;
-                let request = PreparedRequest {
-                    body,
-                    digest: manifest.request_digest.clone(),
-                    idempotency_key: manifest.idempotency_key.clone(),
-                };
                 Ok(PreparedJob {
                     id,
                     manifest,
                     request,
+                    target,
                     archive: final_path.join("map.zip"),
                     validated_archive: None,
                 })
@@ -345,7 +364,6 @@ impl JobStore {
             || !manifest.binding.valid()
             || !valid_digest(&manifest.demo_sha256)
             || !valid_digest(&manifest.archive_sha256)
-            || !valid_digest(&manifest.request_digest)
             || serde_json::to_vec(&manifest).map_err(|_| JobError::Integrity)? != header
         {
             return Err(JobError::Integrity);
@@ -353,18 +371,33 @@ impl JobStore {
         if expected.is_some_and(|binding| binding != &manifest.binding) {
             return Err(JobError::InvalidBinding);
         }
-        let body = read_private(&directory.join("request.json"), MAX_REQUEST_BYTES)?;
-        let (target, source, canonical) =
-            validate_request(&body).map_err(|_| JobError::Integrity)?;
+        let (target, request) = if let Some(existing) = &manifest.existing_import {
+            if !crate::evidence::valid_guid(&existing.import_id)
+                || manifest.request_digest.is_some()
+                || manifest.request_bytes.is_some()
+                || manifest.idempotency_key.is_some()
+            {
+                return Err(JobError::Integrity);
+            }
+            (existing.target.clone(), None)
+        } else {
+            let body = read_private(&directory.join("request.json"), MAX_REQUEST_BYTES)?;
+            let (target, source, canonical) =
+                validate_request(&body).map_err(|_| JobError::Integrity)?;
+            if source.demo != manifest.demo_sha256
+                || source.schema != manifest.source_schema_version
+                || source.exporter != manifest.archive_exporter_header
+                || canonical.body != body
+                || Some(&canonical.digest) != manifest.request_digest.as_ref()
+                || Some(&canonical.idempotency_key) != manifest.idempotency_key.as_ref()
+                || Some(body.len() as u64) != manifest.request_bytes
+            {
+                return Err(JobError::Integrity);
+            }
+            (target, Some(canonical))
+        };
         if target.match_map_id != manifest.match_map_id
             || target.evidence_revision != manifest.evidence_revision
-            || source.demo != manifest.demo_sha256
-            || source.schema != manifest.source_schema_version
-            || source.exporter != manifest.archive_exporter_header
-            || canonical.body != body
-            || canonical.digest != manifest.request_digest
-            || canonical.idempotency_key != manifest.idempotency_key
-            || body.len() as u64 != manifest.request_bytes
         {
             return Err(JobError::Integrity);
         }
@@ -389,13 +422,16 @@ impl JobStore {
                 provenance.exporter_version
             ) != manifest.archive_exporter_header
             || archive_bytes.len() as u64 != manifest.archive_bytes
+            || (manifest.existing_import.is_some()
+                && inspected.map_name.as_deref() != Some(target.expected_map_name.as_str()))
         {
             return Err(JobError::Integrity);
         }
         Ok(PreparedJob {
             id: id.into(),
             manifest,
-            request: canonical,
+            request,
+            target,
             archive,
             validated_archive: if retain_archive
                 && archive_bytes.len() <= crate::auth::MAX_ARCHIVE_BYTES
@@ -563,11 +599,11 @@ fn validate_request(body: &[u8]) -> Result<(Target, RequestSource, PreparedReque
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    pub(super) fn test_root() -> tempfile::TempDir {
+    pub(crate) fn test_root() -> tempfile::TempDir {
         #[cfg(windows)]
         return tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
         #[cfg(not(windows))]

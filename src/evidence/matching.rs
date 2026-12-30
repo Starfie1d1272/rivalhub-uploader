@@ -449,11 +449,19 @@ fn utc_day(timestamp: &str) -> Option<i64> {
 }
 
 fn valid_target(demo: &ObservedMap, event: &Event, series: &Series, map: &WebsiteMap) -> bool {
-    let target = &map.target;
     let map_name = demo.map_name.trim();
     !map_name.is_empty()
         && map_name.eq_ignore_ascii_case(map.map_name.trim())
-        && map_name.eq_ignore_ascii_case(target.expected_map_name.trim())
+        && valid_directory_target(event, series, map)
+}
+
+pub(super) fn valid_directory_target(event: &Event, series: &Series, map: &WebsiteMap) -> bool {
+    let target = &map.target;
+    !map.map_name.trim().is_empty()
+        && map
+            .map_name
+            .trim()
+            .eq_ignore_ascii_case(target.expected_map_name.trim())
         && target.season_id == event.season_id
         && target.stage_key == series.stage_key
         && target.match_id == series.id
