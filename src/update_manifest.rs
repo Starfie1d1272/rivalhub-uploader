@@ -75,7 +75,12 @@ impl VerifiedInstaller {
             hasher.update(&block[..count]);
         }
         let actual_size = self.size + 1 - reader.limit();
-        if actual_size != self.size || format!("{:x}", hasher.finalize()) != self.sha256 {
+        let actual_sha256: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if actual_size != self.size || actual_sha256 != self.sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "installer size or SHA-256 mismatch",
@@ -398,7 +403,7 @@ mod tests {
         let manifest = json!({
             "schemaVersion": SCHEMA, "version": "1.0.2",
             "assets": {"windowsInstaller": {
-                "name": name, "size": 4, "sha256": format!("{:x}", Sha256::digest(b"good")),
+                "name": name, "size": 4, "sha256": "770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c",
                 "urls": [url],
             }},
         });
