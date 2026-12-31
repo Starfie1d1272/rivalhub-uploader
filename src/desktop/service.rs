@@ -169,11 +169,11 @@ impl Reply {
     }
 }
 
-/// Local worker handoff, not confirmation of any website receipt or approval to install.
+/// Local worker handoff only; review_required reflects known work in this session,
+/// not a scan of historical jobs or confirmation of any website receipt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DrainOutcome {
     Quiescent { review_required: bool },
-    ReviewRequired,
     PersistenceUncertain,
     AlreadyDraining,
     Cancelled,
@@ -187,7 +187,6 @@ struct Drain {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandoffState {
     Review,
-    PausedReview,
     PersistenceUncertain,
 }
 
@@ -218,11 +217,6 @@ fn record_handoff(
         } => {
             handoff.remove(id);
         }
-        View::Job {
-            interrupted: true, ..
-        } => {
-            handoff.insert(id.to_owned(), HandoffState::PausedReview);
-        }
         _ => {
             handoff.insert(id.to_owned(), HandoffState::Review);
         }
@@ -249,17 +243,16 @@ fn poll_drain(drain: &mut Option<Drain>, has_work: bool, handoff: &HashMap<Strin
         let uncertain = handoff
             .values()
             .any(|s| *s == HandoffState::PersistenceUncertain);
-        let needs_review = handoff.values().any(|s| *s == HandoffState::Review);
+        // Durable unresolved receipts survive restart without an implicit resend.
+        // They do not make the local worker busy, with or without interruption.
         let outcome = if uncertain {
             DrainOutcome::PersistenceUncertain
-        } else if needs_review {
-            DrainOutcome::ReviewRequired
         } else {
             DrainOutcome::Quiescent {
                 review_required: !handoff.is_empty(),
             }
         };
-        if result.send(outcome).is_err() || uncertain || needs_review {
+        if result.send(outcome).is_err() || uncertain {
             *drain = None;
         }
     }
@@ -998,10 +991,14 @@ impl Service {
                     handoff.insert(id.to_owned(), HandoffState::PersistenceUncertain);
                 }
                 // Preserve receipt/status after a failed post-submit read; do not retry here.
-                let reply = if let Ok(state) = store.status_for_site(id, &self.site) {
-                    failed_job_view(&state, err)
-                } else {
-                    Error::from(err).reply()
+                let reply = match store.status_for_site(id, &self.site) {
+                    Ok(state) => failed_job_view(&state, err),
+                    Err(readback) => {
+                        if storage_uncertain(readback) {
+                            handoff.insert(id.to_owned(), HandoffState::PersistenceUncertain);
+                        }
+                        Error::from(err).reply()
+                    }
                 };
                 record_handoff(handoff, id, &reply, false);
                 reply
@@ -1473,57 +1470,44 @@ mod tests {
             ),
         };
         let mut handoff = HashMap::new();
-        let snapshot = serde_json::to_vec(&state).unwrap();
-        let reply = job_view(&state);
-        assert!(matches!(
-            reply.view,
-            View::Job {
-                phase: "unconfirmed",
-                next: "resume",
-                ..
-            }
-        ));
-        record_handoff(&mut handoff, &state.job_id, &reply, true);
-
-        let (lease, release) = channel();
-        let (ready, result) = channel();
-        let mut drain = Some(Drain {
-            release,
-            result: Some(ready),
-        });
-        // An active preview or pending pairing is busy even while the UI
-        // reports a completed paint. Do not resolve it or cancel on behalf of an updater.
-        poll_drain(&mut drain, true, &handoff);
-        assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
-        poll_drain(&mut drain, false, &handoff);
-        assert_eq!(result.try_recv().unwrap(), DrainOutcome::ReviewRequired);
-        assert!(drain.is_none());
-        assert_eq!(serde_json::to_vec(&state).unwrap(), snapshot);
-        drop(lease);
-
-        // Only a separately completed explicit pause is stable for local
-        // handoff; the real receipt is still unconfirmed and has the same attempt.
-        state.interrupted = true;
-        let saved = serde_json::to_vec(&state).unwrap();
-        record_handoff(&mut handoff, &state.job_id, &job_view(&state), true);
-        let (lease, release) = channel();
-        let (ready, result) = channel();
-        let mut drain = Some(Drain {
-            release,
-            result: Some(ready),
-        });
-        poll_drain(&mut drain, false, &handoff);
-        assert_eq!(
-            result.try_recv().unwrap(),
-            DrainOutcome::Quiescent {
-                review_required: true
-            }
-        );
-        assert!(drain.is_some());
-        assert_eq!(serde_json::to_vec(&state).unwrap(), saved);
-        drop(lease);
-        poll_drain(&mut drain, false, &handoff);
-        assert!(drain.is_none());
+        // An unresolved durable receipt is identical for handoff whether the
+        // explicit request completed normally or was interrupted. It is neither
+        // automatically confirmed nor made to resend on a new process.
+        for interrupted in [false, true] {
+            state.interrupted = interrupted;
+            let snapshot = serde_json::to_vec(&state).unwrap();
+            let reply = job_view(&state);
+            assert!(matches!(
+                reply.view,
+                View::Job {
+                    phase: "unconfirmed",
+                    next: "resume",
+                    ..
+                }
+            ));
+            record_handoff(&mut handoff, &state.job_id, &reply, true);
+            let (lease, release) = channel();
+            let (ready, result) = channel();
+            let mut drain = Some(Drain {
+                release,
+                result: Some(ready),
+            });
+            // Preview/pairing can still be busy after the UI has painted.
+            poll_drain(&mut drain, true, &handoff);
+            assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+            poll_drain(&mut drain, false, &handoff);
+            assert_eq!(
+                result.try_recv().unwrap(),
+                DrainOutcome::Quiescent {
+                    review_required: true
+                }
+            );
+            assert!(drain.is_some());
+            assert_eq!(serde_json::to_vec(&state).unwrap(), snapshot);
+            drop(lease);
+            poll_drain(&mut drain, false, &handoff);
+            assert!(drain.is_none());
+        }
 
         handoff.insert(state.job_id.clone(), HandoffState::PersistenceUncertain);
         record_handoff(&mut handoff, &state.job_id, &job_view(&state), false);
