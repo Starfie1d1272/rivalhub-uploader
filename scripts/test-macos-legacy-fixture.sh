@@ -85,12 +85,37 @@ exporter="$app/Contents/Resources/tools/cs2df"
 [[ $("$exporter" --version) == 'cs2df 6.2.0' ]]
 assert_preserved
 
+# Exercise the identical Python flock used by stock, without launching stock.
+# The same helper checks contention in both directions and the released lock.
+cat > "$root/probe-instance-lock.py" <<'PY'
+import fcntl
+import os
+import subprocess
+import sys
+
+mode, executable, data = sys.argv[1:]
+with open(os.path.join(data, "uploader.instance.lock"), "a+b") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+    except BlockingIOError:
+        locked = False
+    if locked == (mode == "native"):
+        raise SystemExit("Unexpected original instance lock availability")
+    if mode in ("stock", "native"):
+        env = dict(os.environ, RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT=data)
+        result = subprocess.run([executable], env=env, timeout=10, check=False)
+        if result.returncode != 2:
+            raise SystemExit("Occupied instance lock did not reject fixture")
+        if mode == "stock" and os.path.exists(os.path.join(data, "rust-compat-v1")):
+            raise SystemExit("Blocked fixture initialized state")
+PY
+
 # Use LaunchServices on the installed .app, with no arguments, no Accessibility
 # or Screen Recording permission, and no changes to Gatekeeper.
-swift - "$app" "$data" <<'SWIFT'
+swift - "$app" "$data" "$(command -v python3)" "$root/probe-instance-lock.py" <<'SWIFT'
 import AppKit
 import CoreGraphics
-import Darwin
 
 let bundle = URL(fileURLWithPath: CommandLine.arguments[1])
 let data = CommandLine.arguments[2]
@@ -102,28 +127,21 @@ func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
     }
     return false
 }
-func fixtureLaunchRefused() -> Bool {
+func probeInstanceLock(_ mode: String) -> Bool {
     let child = Process()
-    child.executableURL = bundle.appendingPathComponent("Contents/MacOS/rivalhub-demo-uploader")
-    var environment = ProcessInfo.processInfo.environment
-    environment["RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT"] = data
-    child.environment = environment
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[3])
+    child.arguments = [
+        CommandLine.arguments[4], mode,
+        bundle.appendingPathComponent("Contents/MacOS/rivalhub-demo-uploader").path, data
+    ]
     do { try child.run() } catch { return false }
-    guard wait(10, for: { !child.isRunning }) else {
+    guard wait(15, for: { !child.isRunning }) else {
         child.terminate()
         return false
     }
-    return child.terminationStatus == 2
+    return child.terminationStatus == 0
 }
-// The real 1.0.1 uses flock(LOCK_EX | LOCK_NB) on this same profile file.
-let lockFD = Darwin.open(data + "/uploader.instance.lock", O_RDWR | O_CLOEXEC)
-guard lockFD >= 0, Darwin.flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
-    fputs("Cannot acquire the stock-style fixture lock.\n", stderr)
-    exit(1)
-}
-let oldLockBlockedLaunch = fixtureLaunchRefused()
-_ = Darwin.flock(lockFD, LOCK_UN)
-guard oldLockBlockedLaunch, !FileManager.default.fileExists(atPath: data + "/rust-compat-v1") else {
+guard probeInstanceLock("stock") else {
     fputs("Stock-style flock did not reject fixture launch before state initialization.\n", stderr)
     exit(1)
 }
@@ -155,16 +173,11 @@ let visible = wait(20) {
         ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
     } == true
 }
-let probe = Darwin.flock(lockFD, LOCK_EX | LOCK_NB)
-let oldLockBlocked = probe != 0 && errno == EWOULDBLOCK
-if probe == 0 { _ = Darwin.flock(lockFD, LOCK_UN) }
-let secondRejected = visible && oldLockBlocked && fixtureLaunchRefused()
+let secondRejected = visible && probeInstanceLock("native")
 let quit = application.terminate() && wait(10, for: { application.isTerminated })
-let released = quit && Darwin.flock(lockFD, LOCK_EX | LOCK_NB) == 0
-if released { _ = Darwin.flock(lockFD, LOCK_UN) }
-_ = Darwin.close(lockFD)
-guard visible, oldLockBlocked, secondRejected, quit, released else {
-    fputs("Fixture lifecycle failed: visible=\(visible), oldLockBlocked=\(oldLockBlocked), secondRejected=\(secondRejected), quit=\(quit), released=\(released).\n", stderr)
+let released = quit && probeInstanceLock("free")
+guard visible, secondRejected, quit, released else {
+    fputs("Fixture lifecycle failed: visible=\(visible), secondRejected=\(secondRejected), quit=\(quit), released=\(released).\n", stderr)
     exit(1)
 }
 print("LaunchServices started the no-argument fixture; native window, original flock and release verified.")
