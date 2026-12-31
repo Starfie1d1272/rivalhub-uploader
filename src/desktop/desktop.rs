@@ -81,7 +81,7 @@ fn config(mut args: impl Iterator<Item = OsString>) -> Result<Service, ()> {
 }
 
 #[cfg(feature = "legacy-fixture")]
-fn fixture_config() -> Result<Service, ()> {
+fn fixture_config() -> Result<(Service, std::fs::File), ()> {
     use rivalhub_uploader::legacy_fixture::Launch;
     use std::path::PathBuf;
 
@@ -92,21 +92,25 @@ fn fixture_config() -> Result<Service, ()> {
         PathBuf::from(std::env::var_os("RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT").ok_or(())?);
     let executable = std::env::current_exe().map_err(|_| ())?;
     let launch = Launch::resolve(&fixture, &executable).ok_or(())?;
+    let instance_lock = launch.acquire_instance_lock().ok_or(())?;
     launch.prepare_state().ok_or(())?;
     JobStore::open(&launch.root).map_err(|_| ())?;
-    Ok(Service {
-        site: launch.site,
-        root: launch.root,
-        // The exporter module verifies the pinned bytes before executing.
-        exporter: Some(launch.exporter),
-    })
+    Ok((
+        Service {
+            site: launch.site,
+            root: launch.root,
+            // The exporter module verifies the pinned bytes before executing.
+            exporter: Some(launch.exporter),
+        },
+        instance_lock,
+    ))
 }
 
 pub(crate) fn run() -> Result<(), ()> {
     #[cfg(not(feature = "legacy-fixture"))]
     let service = config(std::env::args_os().skip(1))?;
     #[cfg(feature = "legacy-fixture")]
-    let service = fixture_config()?;
+    let (service, instance_lock) = fixture_config()?;
     let origin = service.site.origin().to_owned();
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let window = WindowBuilder::new()
@@ -182,6 +186,8 @@ pub(crate) fn run() -> Result<(), ()> {
     window.set_visible(true);
     event_loop.run(move |event, _, flow| {
         let _ = (&window, &web_context); // Keep the parent and context alive.
+        #[cfg(feature = "legacy-fixture")]
+        let _ = &instance_lock; // Hold through worker shutdown and the native event loop.
         *flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {

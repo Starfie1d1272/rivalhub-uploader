@@ -41,7 +41,8 @@ trap cleanup EXIT
 touch "$data/.rivalhub-uploader-legacy-fixture"
 printf '{"baseUrl":"%s","pairingId":"synthetic-browser-intent"}' "$origin" > "$data/connection.json"
 printf 'keep user bytes' > "$data/synthetic-user-data.txt"
-shasum -a 256 "$data/connection.json" "$data/synthetic-user-data.txt" > "$root/original.sha256"
+printf '1' > "$data/uploader.instance.lock"
+shasum -a 256 "$data/connection.json" "$data/synthetic-user-data.txt" "$data/uploader.instance.lock" > "$root/original.sha256"
 # No -U: an unexpected existing item causes the fixture to fail rather than overwrite.
 security add-generic-password -s "$service" -a "$account" -w "$fixture_value" -T /usr/bin/security
 seeded=true
@@ -89,9 +90,45 @@ assert_preserved
 swift - "$app" "$data" <<'SWIFT'
 import AppKit
 import CoreGraphics
+import Darwin
 
 let bundle = URL(fileURLWithPath: CommandLine.arguments[1])
 let data = CommandLine.arguments[2]
+func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if condition() { return true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    }
+    return false
+}
+func fixtureLaunchRefused() -> Bool {
+    let child = Process()
+    child.executableURL = bundle.appendingPathComponent("Contents/MacOS/rivalhub-demo-uploader")
+    var environment = ProcessInfo.processInfo.environment
+    environment["RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT"] = data
+    child.environment = environment
+    do { try child.run() } catch { return false }
+    guard wait(10, for: { !child.isRunning }) else {
+        child.terminate()
+        return false
+    }
+    return child.terminationStatus == 2
+}
+// The real 1.0.1 uses flock(LOCK_EX | LOCK_NB) on this same profile file.
+let lockFD = Darwin.open(data + "/uploader.instance.lock", O_RDWR | O_CLOEXEC)
+guard lockFD >= 0, Darwin.flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+    fputs("Cannot acquire the stock-style fixture lock.\n", stderr)
+    exit(1)
+}
+let oldLockBlockedLaunch = fixtureLaunchRefused()
+_ = Darwin.flock(lockFD, LOCK_UN)
+guard oldLockBlockedLaunch, !FileManager.default.fileExists(atPath: data + "/rust-compat-v1") else {
+    fputs("Stock-style flock did not reject fixture launch before state initialization.\n", stderr)
+    exit(1)
+}
+print("Stock-style flock rejected native fixture launch before state initialization.")
+
 let config = NSWorkspace.OpenConfiguration()
 config.createsNewApplicationInstance = true
 config.environment = ["RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT": data]
@@ -103,14 +140,6 @@ NSWorkspace.shared.openApplication(at: bundle, configuration: config) { app, err
         if let error { fputs("Fixture launch failed: \(error)\n", stderr) }
         started = true
     }
-}
-func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
-        if condition() { return true }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    }
-    return false
 }
 guard wait(20, for: { started }), let application,
       application.bundleURL?.resolvingSymlinksInPath().path == bundle.resolvingSymlinksInPath().path else {
@@ -126,12 +155,19 @@ let visible = wait(20) {
         ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
     } == true
 }
+let probe = Darwin.flock(lockFD, LOCK_EX | LOCK_NB)
+let oldLockBlocked = probe != 0 && errno == EWOULDBLOCK
+if probe == 0 { _ = Darwin.flock(lockFD, LOCK_UN) }
+let secondRejected = visible && oldLockBlocked && fixtureLaunchRefused()
 let quit = application.terminate() && wait(10, for: { application.isTerminated })
-guard visible, quit else {
-    fputs("Installed fixture did not show its native window and quit normally.\n", stderr)
+let released = quit && Darwin.flock(lockFD, LOCK_EX | LOCK_NB) == 0
+if released { _ = Darwin.flock(lockFD, LOCK_UN) }
+_ = Darwin.close(lockFD)
+guard visible, oldLockBlocked, secondRejected, quit, released else {
+    fputs("Fixture lifecycle failed: visible=\(visible), oldLockBlocked=\(oldLockBlocked), secondRejected=\(secondRejected), quit=\(quit), released=\(released).\n", stderr)
     exit(1)
 }
-print("LaunchServices started the no-argument fixture; native window and separate job root verified.")
+print("LaunchServices started the no-argument fixture; native window, original flock and release verified.")
 SWIFT
 [[ -d "$state" ]]
 assert_preserved
