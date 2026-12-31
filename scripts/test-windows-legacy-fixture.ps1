@@ -54,6 +54,11 @@ function Run-Setup($Exe, $Label, $Destination = $target, $Reject = '') {
     } elseif ($proc.ExitCode -ne 0) {
         throw "$Label failed (exit $($proc.ExitCode)): $($setupLog -split '\r?\n' | Select-Object -Last 16 | Out-String)"
     }
+    if ($Exe -eq $StockInstaller -and
+        ($setupLog -match 'DAK installer updateMode=1|-- Run entry --' -or
+         (Get-Process -Name 'rivalhub-demo-uploader' -ErrorAction SilentlyContinue))) {
+        throw 'The stock desktop or updater must not run during this fixture.'
+    }
     Write-Host "$Label exit=$($proc.ExitCode)"
 }
 
@@ -110,8 +115,10 @@ try {
         if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 250
     }
-    if ($proc.MainWindowHandle -eq [IntPtr]::Zero -or !(Test-Path -LiteralPath "$state\webview" -PathType Container)) {
-        throw 'Installed no-argument desktop did not create a window with isolated WebView state.'
+    # The app makes its window visible only after creating WebView2. The
+    # incognito browser is not required to materialize a cache directory.
+    if ($proc.MainWindowHandle -eq [IntPtr]::Zero -or !(Test-Path -LiteralPath $state -PathType Container)) {
+        throw 'Installed no-argument desktop did not show a window with an isolated job root.'
     }
     if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
         throw 'Installed desktop did not close cleanly.'
