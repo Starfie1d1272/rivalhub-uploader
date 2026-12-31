@@ -308,7 +308,7 @@ dependencies = [
 [[package]]
 name = "cs2-demo-analysis"
 version = "0.1.0"
-source = "git+https://github.com/Starfie1d1272/cs2-demo-analysis?rev=245fd7d19102507cedf88183ea1994e9fca2e426#245fd7d19102507cedf88183ea1994e9fca2e426"
+source = "git+https://github.com/Starfie1d1272/cs2-demo-analysis?rev=4241e14cced862ef68a0d66927435333dfb9c08a#4241e14cced862ef68a0d66927435333dfb9c08a"
 dependencies = [
  "cs2df-reader",
  "serde",
