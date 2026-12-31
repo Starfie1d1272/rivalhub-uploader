@@ -1,0 +1,73 @@
+name: Windows legacy installer qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-legacy-qualification.yml'
+      - 'packaging/windows-legacy-fixture.iss'
+      - 'scripts/package-candidate-windows.ps1'
+      - 'scripts/test-windows-legacy-fixture.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned private DAK source
+        shell: bash
+        env:
+          DAK_CANDIDATE_READ_KEY: ${{ secrets.DAK_CANDIDATE_READ_KEY }}
+        run: |
+          set -euo pipefail
+          : "${DAK_CANDIDATE_READ_KEY:?Missing the candidate repository read key}"
+          umask 077
+          auth="$(mktemp -d)"
+          trap 'rm -f "$auth/key" "$auth/known_hosts"; rmdir "$auth"' EXIT
+          printf '%s\n' "$DAK_CANDIDATE_READ_KEY" > "$auth/key"
+          unset DAK_CANDIDATE_READ_KEY
+          ssh-keyscan -T 10 -p 443 -t ed25519 ssh.github.com > "$auth/known_hosts"
+          test "$(ssh-keygen -lf "$auth/known_hosts" | awk '{print $2}')" = 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
+          source_repo="$RUNNER_TEMP/dak-source.git"
+          if command -v cygpath >/dev/null; then
+            source_repo="$(cygpath -m "$source_repo")"
+          fi
+          git init --bare --quiet "$source_repo"
+          rev='245fd7d19102507cedf88183ea1994e9fca2e426'
+          GIT_SSH_COMMAND="ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/known_hosts'" \
+            git -C "$source_repo" fetch --no-tags ssh://git@ssh.github.com:443/Starfie1d1272/cs2-demo-analysis "+${rev}:refs/heads/pinned"
+          test "$(git -C "$source_repo" rev-parse refs/heads/pinned)" = "$rev"
+          file_url='file://'
+          if [[ "$source_repo" != /* ]]; then file_url='file:///'; fi
+          {
+            echo 'CARGO_NET_GIT_FETCH_WITH_CLI=true'
+            echo 'GIT_CONFIG_COUNT=1'
+            echo "GIT_CONFIG_KEY_0=url.${file_url}$source_repo.insteadOf"
+            echo 'GIT_CONFIG_VALUE_0=https://github.com/Starfie1d1272/cs2-demo-analysis'
+          } >> "$GITHUB_ENV"
+      - name: Fetch locked build dependencies
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Build and qualify the pinned legacy installer fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $legacy = "$env:RUNNER_TEMP\stock-installer.exe"
+          $cs2df = "$env:RUNNER_TEMP\cs2df.zip"
+          $inno = "$env:RUNNER_TEMP\innosetup-6.2.2.exe"
+          curl.exe --fail --location --max-time 45 'https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe' --output $legacy
+          curl.exe --fail --location --max-time 45 'https://github.com/Starfie1d1272/cs2-demo-format/releases/download/v6.2.0/cs2df-v6.2.0-x86_64-pc-windows-msvc.zip' --output $cs2df
+          curl.exe --fail --location --max-time 45 'https://github.com/jrsoftware/issrc/releases/download/is-6_2_2/innosetup-6.2.2.exe' --output $inno
+          if ((Get-FileHash -LiteralPath $inno).Hash -ne '8117d10d00a2ad33a1390978ea3872861c330e087914410a6377b22c4c5b8563') {
+              throw 'Expected the exact Inno Setup 6.2.2 compiler distribution.'
+          }
+          $compilerDir = "$env:RUNNER_TEMP\inno-qualification"
+          $compilerSetup = Start-Process -FilePath $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=""$compilerDir""" -WindowStyle Hidden -Wait -PassThru
+          if ($compilerSetup.ExitCode -ne 0) { throw "Inno compiler setup failed: $($compilerSetup.ExitCode)" }
+          $out = "$env:RUNNER_TEMP\installer-qualification-build"
+          ./scripts/package-candidate-windows.ps1 -ExporterArchive $cs2df -OutputDir $out -Iscc "$compilerDir\ISCC.exe" -LegacyFixture
+          ./scripts/test-windows-legacy-fixture.ps1 -StockInstaller $legacy -FixtureInstaller "$out\setup\RivalHub-Uploader-Legacy-Qualification-ONLY.exe"

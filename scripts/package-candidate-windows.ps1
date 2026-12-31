@@ -1,13 +1,19 @@
 param(
     [Parameter(Mandatory)][string]$ExporterArchive,
     [Parameter(Mandatory)][string]$OutputDir,
-    [string]$Iscc
+    [string]$Iscc,
+    [switch]$LegacyFixture
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (!$IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Run this script on native Windows x64.'
 }
+
+if ($LegacyFixture -and (!$Iscc -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted')) {
+    throw 'The same-AppId fixture is only built with ISCC on a disposable GitHub-hosted runner.'
+}
+$Features = if ($LegacyFixture) { 'desktop,legacy-fixture' } else { 'desktop,private-candidate' }
 
 $Archive = (Resolve-Path -LiteralPath $ExporterArchive).Path
 $PackageSha = 'e0fb7b01e0562a9c10422a5788d6ca4e5d0b4078eeb2fd85bc453d87eb0c0c48'
@@ -20,7 +26,7 @@ $Source = (Resolve-Path "$PSScriptRoot/..").Path
 $Build = New-Item -ItemType Directory -Path "$Out/build"
 Push-Location $Source
 try {
-    cargo build --offline --locked --release --features desktop,private-candidate --bins --target x86_64-pc-windows-msvc --target-dir $Build.FullName
+    cargo build --offline --locked --release --features $Features --bins --target x86_64-pc-windows-msvc --target-dir $Build.FullName
 } finally {
     Pop-Location
 }
@@ -36,11 +42,14 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric candidate 
 & $Cli exporter $Exporter --json
 if ((& $Exporter --version) -ne 'cs2df 6.2.0') { throw 'CS2DF version mismatch.' }
 
-Compress-Archive -Path "$Payload/*" -DestinationPath "$Out/rivalhub-uploader-candidate-$Version-windows-x64-portable.zip"
+if (!$LegacyFixture) {
+    Compress-Archive -Path "$Payload/*" -DestinationPath "$Out/rivalhub-uploader-candidate-$Version-windows-x64-portable.zip"
+}
 if ($Iscc) {
     $Compiler = (Resolve-Path -LiteralPath $Iscc).Path
     New-Item -ItemType Directory -Path "$Out/setup" | Out-Null
-    & $Compiler "/DAppVersion=$Version" "/DPayloadDir=$Payload" "/DOutputDir=$Out\setup" "$PSScriptRoot/../packaging/windows-candidate.iss"
+    $Definition = if ($LegacyFixture) { 'windows-legacy-fixture.iss' } else { 'windows-candidate.iss' }
+    & $Compiler "/DAppVersion=$Version" "/DPayloadDir=$Payload" "/DOutputDir=$Out\setup" "$PSScriptRoot/../packaging/$Definition"
 }
 Get-ChildItem -LiteralPath $Out -Filter '*.zip' | Get-FileHash
 if ($Iscc) { Get-ChildItem -LiteralPath "$Out/setup" -Filter '*.exe' | Get-FileHash }
