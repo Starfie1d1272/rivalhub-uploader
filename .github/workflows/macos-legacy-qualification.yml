@@ -17,33 +17,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch pinned private DAK source
-        shell: bash
-        env:
-          DAK_CANDIDATE_READ_KEY: ${{ secrets.DAK_CANDIDATE_READ_KEY }}
-        run: |
-          set -euo pipefail
-          : "${DAK_CANDIDATE_READ_KEY:?Missing the candidate repository read key}"
-          umask 077
-          auth="$(mktemp -d)"
-          trap 'rm -f "$auth/key" "$auth/known_hosts"; rmdir "$auth"' EXIT
-          printf '%s\n' "$DAK_CANDIDATE_READ_KEY" > "$auth/key"
-          unset DAK_CANDIDATE_READ_KEY
-          ssh-keyscan -T 10 -p 443 -t ed25519 ssh.github.com > "$auth/known_hosts"
-          test "$(ssh-keygen -lf "$auth/known_hosts" | awk '{print $2}')" = 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
-          source_repo="$RUNNER_TEMP/dak-source.git"
-          git init --bare --quiet "$source_repo"
-          rev="$(tr -d '\r' < Cargo.lock | sed -nE 's|^source = "git\+https://github\.com/Starfie1d1272/cs2-demo-analysis\?rev=[0-9a-f]{40}#([0-9a-f]{40})"$|\1|p')"
-          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-          GIT_SSH_COMMAND="ssh -F /dev/null -i '$auth/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$auth/known_hosts'" \
-            git -C "$source_repo" fetch --no-tags ssh://git@ssh.github.com:443/Starfie1d1272/cs2-demo-analysis "+${rev}:refs/heads/pinned"
-          test "$(git -C "$source_repo" rev-parse refs/heads/pinned)" = "$rev"
-          {
-            echo 'CARGO_NET_GIT_FETCH_WITH_CLI=true'
-            echo 'GIT_CONFIG_COUNT=1'
-            echo "GIT_CONFIG_KEY_0=url.file://$source_repo.insteadOf"
-            echo 'GIT_CONFIG_VALUE_0=https://github.com/Starfie1d1272/cs2-demo-analysis'
-          } >> "$GITHUB_ENV"
       - name: Fetch locked build dependencies
         run: cargo fetch --locked --target aarch64-apple-darwin
       - name: Build and qualify the legacy DMG fixture
