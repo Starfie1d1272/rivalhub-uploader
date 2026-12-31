@@ -26,7 +26,8 @@ jobs:
           persist-credentials: false
       - name: Fetch locked build dependencies
         shell: bash
-        run: cargo fetch --locked --target "$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')"
+        run: |
+          cargo fetch --locked --target "$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')"
       - name: Download public match fixture
         if: matrix.kind == 'cli'
         shell: bash
