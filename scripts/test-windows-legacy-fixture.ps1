@@ -1,7 +1,8 @@
 # Exercise the actual stock installer, never the stock desktop or updater.
 param(
     [Parameter(Mandatory)][string]$StockInstaller,
-    [Parameter(Mandatory)][string]$FixtureInstaller
+    [Parameter(Mandatory)][string]$FixtureInstaller,
+    [Parameter(Mandatory)][ValidateSet('default', 'unicode')][string]$Case
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -13,13 +14,20 @@ $stockDigest = 'a9f0a129e6a64c194f63150f214aa9b7f83cf51b96f7f40d1eaf447c06b2c243
 if ((Get-FileHash -LiteralPath $StockInstaller).Hash -ne $stockDigest) {
     throw 'The stock installer must be the exact 1.0.1 release asset.'
 }
-$root = Join-Path $env:RUNNER_TEMP 'legacy installer qualification'
-$target = Join-Path $env:LOCALAPPDATA 'Programs\RivalHub Demo Uploader'
+$root = Join-Path $env:RUNNER_TEMP "legacy installer qualification $Case"
+$target = if ($Case -eq 'unicode') {
+    Join-Path $root '程序 中文 空格'
+} else {
+    Join-Path $env:LOCALAPPDATA 'Programs\RivalHub Demo Uploader'
+}
 $data = Join-Path $env:LOCALAPPDATA 'RivalHub Demo Uploader'
+$preservedName = "RivalHub Demo Uploader.$Case-fixture"
+$preservedData = Join-Path $env:LOCALAPPDATA $preservedName
+Write-Host "Qualification case: $Case"
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7647899F-A612-4C70-9B49-B7D289609F32}_is1'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'RivalHub Demo Uploader.lnk'
 $desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'RivalHub Demo Uploader.lnk'
-foreach ($path in $root, $target, $data, $key, $link, $desktopLink) {
+foreach ($path in $root, $target, $data, $preservedData, $key, $link, $desktopLink) {
     if (Test-Path -LiteralPath $path) { throw "Nonempty legacy fixture: $path" }
 }
 if (Get-Process -Name 'rivalhub-demo-uploader' -ErrorAction SilentlyContinue) {
@@ -27,6 +35,7 @@ if (Get-Process -Name 'rivalhub-demo-uploader' -ErrorAction SilentlyContinue) {
 }
 New-Item -ItemType Directory -Path $root, $data | Out-Null
 $env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT = $data
+$env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_INSTALL_DIR = $target
 $marker = Join-Path $data '.rivalhub-uploader-legacy-fixture'
 $connection = Join-Path $data 'connection.json'
 $userData = Join-Path $data 'synthetic-user-data.txt'
@@ -62,18 +71,51 @@ function Run-Setup($Exe, $Label, $Destination = $target, $Reject = '') {
     Write-Host "$Label exit=$($proc.ExitCode)"
 }
 
+# Reuse the old fixture's Unicode IShellLinkW reader; WScript can return ANSI paths.
+if (-not ('UploaderFixtureShortcut' -as [type])) {
+Add-Type @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface UploaderFixtureShellLinkW {
+  void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, IntPtr data, uint flags);
+  void GetIDList(out IntPtr value);
+  void SetIDList(IntPtr value);
+  void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int max);
+  void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+  void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int max);
+  void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string value);
+  void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int max);
+}
+public static class UploaderFixtureShortcut {
+  public static string[] Read(string path) {
+    var link = (UploaderFixtureShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+    try {
+      ((IPersistFile)link).Load(path, 0);
+      var target = new StringBuilder(32768); var directory = new StringBuilder(32768);
+      link.GetPath(target, target.Capacity, IntPtr.Zero, 4);
+      link.GetWorkingDirectory(directory, directory.Capacity);
+      var arguments = new StringBuilder(32768);
+      link.GetArguments(arguments, arguments.Capacity);
+      return new string[] {target.ToString(), directory.ToString(), arguments.ToString()};
+    } finally { Marshal.FinalReleaseComObject(link); }
+  }
+}
+'@
+}
+
 function Assert-Registration($Version) {
     $entry = Get-ItemProperty -LiteralPath $key
     if ($entry.DisplayVersion -ne $Version -or
         $entry.'Inno Setup: App Path'.TrimEnd('\') -ne $target) {
-        throw "Expected version $Version in the original HKCU AppId and default directory."
+        throw "Expected version $Version in the original HKCU AppId and registered directory."
     }
-    $shell = New-Object -ComObject WScript.Shell
     foreach ($shortcut in $link, $desktopLink) {
         if (!(Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut $shortcut" }
-        $entry = $shell.CreateShortcut($shortcut)
-        if ($entry.TargetPath -ne $desktop -or $entry.Arguments -or
-            $entry.WorkingDirectory.TrimEnd('\') -ne $target) {
+        $entry = [UploaderFixtureShortcut]::Read($shortcut)
+        if ($entry[0] -ne $desktop -or $entry[2] -or $entry[1].TrimEnd('\') -ne $target) {
             throw 'The legacy no-argument shortcut changed.'
         }
     }
@@ -127,6 +169,9 @@ if (Test-Path -LiteralPath $state) { throw 'Unexpected Rust state before candida
 $env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT = ''
 try { Run-Setup $FixtureInstaller unmarked-fixture $target 'Only the disposable GitHub-hosted legacy fixture' }
 finally { $env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT = $data }
+$env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_INSTALL_DIR = Join-Path $root 'foreign'
+try { Run-Setup $FixtureInstaller wrong-designation $target 'Setup must use the original registered fixture directory' }
+finally { $env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_INSTALL_DIR = $target }
 Run-Setup $FixtureInstaller wrong-directory (Join-Path $root 'foreign') 'Setup must use the original registered fixture directory'
 Assert-Registration '1.0.1'
 if ((Get-FileHash -LiteralPath $desktop).Hash -ne $stockExeDigest) { throw 'Rejected setup modified the old executable.' }
@@ -182,17 +227,33 @@ if ((Get-FileHash -LiteralPath $desktop).Hash -ne $fixtureExeDigest) { throw 'Re
 Assert-Preserved
 
 # This is an explicit fixture uninstall and clean reinstall, not in-place rollback.
-$uninstaller = @(Get-ChildItem -LiteralPath $target -Filter 'unins*.exe' -File)
-if ($uninstaller.Count -ne 1) { throw 'Expected a single uninstaller for the shared AppId.' }
-$result = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -WindowStyle Hidden -Wait -PassThru
-if ($result.ExitCode -ne 0) { throw 'Fixture uninstall failed.' }
-foreach ($path in $desktop, $cli, $exporter, $key, $link, $desktopLink) {
-    if (Test-Path -LiteralPath $path) { throw "Installed program file or registration remained: $path" }
+function Remove-FixtureInstallation {
+    $uninstaller = @(Get-ChildItem -LiteralPath $target -Filter 'unins*.exe' -File)
+    if ($uninstaller.Count -ne 1) { throw 'Expected a single uninstaller for the shared AppId.' }
+    $result = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -WindowStyle Hidden -Wait -PassThru
+    if ($result.ExitCode -ne 0) { throw 'Fixture uninstall failed.' }
+    foreach ($path in $desktop, $cli, $exporter, $key, $link, $desktopLink) {
+        if (Test-Path -LiteralPath $path) { throw "Installed program file or registration remained: $path" }
+    }
+    Assert-Preserved
 }
-Assert-Preserved
+Remove-FixtureInstallation
 Run-Setup $StockInstaller stock-reinstall
 Assert-Registration '1.0.1'
 if ((Get-FileHash -LiteralPath $desktop).Hash -ne $stockExeDigest) { throw 'Reinstalled stock executable bytes differ.' }
 Assert-Preserved
-Write-Host 'Default-path install, rejected setup, native CLI, repair, downgrade refusal and explicit stock reinstall verified.'
+Write-Host "$Case path install, rejected setup, native CLI, repair, downgrade refusal and explicit stock reinstall verified."
+# Preserve this synthetic profile intact before the next disposable install.
+Remove-FixtureInstallation
+$local = (Resolve-Path -LiteralPath $env:LOCALAPPDATA).Path
+if ((Resolve-Path -LiteralPath $data).Path -ne (Join-Path $local 'RivalHub Demo Uploader') -or
+    ((Get-Item -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    $preservedData -ne (Join-Path $local $preservedName) -or (Test-Path -LiteralPath $preservedData)) {
+    throw 'Unexpected fixture profile or preservation target.'
+}
+Rename-Item -LiteralPath $data -NewName $preservedName
+foreach ($original in $before) {
+    $preserved = Join-Path $preservedData (Split-Path -Leaf $original.Path)
+    if ((Get-FileHash -LiteralPath $preserved).Hash -ne $original.Hash) { throw 'Preserved fixture data changed.' }
+}
 if ($guiFailure) { throw $guiFailure }
