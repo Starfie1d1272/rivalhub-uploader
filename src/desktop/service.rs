@@ -11,16 +11,23 @@ use rivalhub_uploader::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) enum Request {
+    // Native host only. This is not a WebView command or an installer trigger.
+    #[allow(dead_code)]
+    DrainForUpdate {
+        release: Receiver<()>,
+        result: Sender<DrainOutcome>,
+    },
     PairStatus,
     PairStart {
         generation: u64,
@@ -100,6 +107,9 @@ pub(crate) enum View {
         notice: Option<&'static str>,
     },
     PreviewExpired,
+    AdmissionPaused {
+        pair_generation: Option<u64>,
+    },
     Note {
         text: &'static str,
     },
@@ -155,6 +165,95 @@ impl Reply {
             },
             authorize_url: flight.map(|flight| flight.started.authorize_url().to_owned()),
             done: true,
+        }
+    }
+}
+
+/// Local worker handoff only; review_required reflects known work in this session,
+/// not a scan of historical jobs or confirmation of any website receipt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DrainOutcome {
+    Quiescent { review_required: bool },
+    PersistenceUncertain,
+    AlreadyDraining,
+    Cancelled,
+}
+
+struct Drain {
+    release: Receiver<()>,
+    result: Option<Sender<DrainOutcome>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffState {
+    Review,
+    PersistenceUncertain,
+}
+
+fn storage_uncertain(error: StateError) -> bool {
+    matches!(
+        error,
+        StateError::Storage
+            | StateError::Integrity
+            | StateError::Job(JobError::Storage | JobError::Integrity)
+    )
+}
+
+// This uses the actual state projection, not a worker's running/idle flag.
+fn record_handoff(
+    handoff: &mut HashMap<String, HandoffState>,
+    id: &str,
+    reply: &Reply,
+    executed: bool,
+) {
+    if !executed && handoff.get(id) == Some(&HandoffState::PersistenceUncertain) {
+        return;
+    }
+    match reply.view {
+        View::Job {
+            phase: "done",
+            next: "complete",
+            ..
+        } => {
+            handoff.remove(id);
+        }
+        _ => {
+            handoff.insert(id.to_owned(), HandoffState::Review);
+        }
+    }
+}
+
+// The lease remains closed even after a positive reply, until the caller
+// releases it (or drops its sender). No cancellation signal reaches a job.
+fn poll_drain(drain: &mut Option<Drain>, has_work: bool, handoff: &HashMap<String, HandoffState>) {
+    let Some(current) = drain.as_mut() else {
+        return;
+    };
+    if !matches!(current.release.try_recv(), Err(TryRecvError::Empty)) {
+        if let Some(result) = current.result.take() {
+            let _ = result.send(DrainOutcome::Cancelled);
+        }
+        *drain = None;
+        return;
+    }
+    if has_work {
+        return;
+    }
+    if let Some(result) = current.result.take() {
+        let uncertain = handoff
+            .values()
+            .any(|s| *s == HandoffState::PersistenceUncertain);
+        // Durable unresolved receipts survive restart without an implicit resend.
+        // They do not make the local worker busy, with or without interruption.
+        let outcome = if uncertain {
+            DrainOutcome::PersistenceUncertain
+        } else {
+            DrainOutcome::Quiescent {
+                review_required: !handoff.is_empty(),
+            }
+        };
+        if result.send(outcome).is_err() || uncertain {
+            *drain = None;
         }
     }
 }
@@ -275,6 +374,10 @@ impl<T> Batch<T> {
         self.preview = None;
     }
 
+    fn has_work(&self) -> bool {
+        self.active.is_some() || self.entries.iter().any(|r| r.view.phase == "waiting")
+    }
+
     fn cancel(&mut self) {
         self.finish("cancelled", "已取消", true);
         for row in &mut self.entries {
@@ -334,9 +437,7 @@ impl<T> Batch<T> {
                 ..
             } = &reply.view
             {
-                row.phase = if *next == "complete" {
-                    "done"
-                } else if *phase == "done" {
+                row.phase = if *phase == "done" && *next != "complete" {
                     "needs_attention"
                 } else {
                     phase
@@ -365,11 +466,10 @@ impl Service {
     ) {
         let mut batch = Batch::<Preview>::default();
         let mut pairing: Option<PairFlight> = None;
+        let mut drain = None;
+        let mut handoff = HashMap::new();
         loop {
-            if cancel.load(Ordering::Relaxed)
-                && (batch.active.is_some()
-                    || batch.entries.iter().any(|r| r.view.phase == "waiting"))
-            {
+            if cancel.load(Ordering::Relaxed) && batch.has_work() {
                 batch.cancel();
                 publish(batch.snapshot(false));
             }
@@ -386,6 +486,7 @@ impl Service {
                 });
                 self.advance(&mut batch, &cancel, &mut publish);
             }
+            poll_drain(&mut drain, batch.has_work() || pairing.is_some(), &handoff);
             let req = match queue.recv_timeout(Duration::from_secs(1)) {
                 Ok(req) => req,
                 Err(RecvTimeoutError::Timeout) => {
@@ -400,7 +501,38 @@ impl Service {
                     break;
                 }
             };
+            // Poll again after waiting: release may arrive while the worker is idle.
+            poll_drain(&mut drain, batch.has_work() || pairing.is_some(), &handoff);
+            if drain.is_some()
+                && matches!(
+                    &req,
+                    Request::Pick(_)
+                        | Request::RetryBatch { .. }
+                        | Request::Execute { .. }
+                        | Request::PairStart { .. }
+                )
+            {
+                let pair_generation = match req {
+                    Request::PairStart { generation, permit } => {
+                        permit.cancel();
+                        Some(generation)
+                    }
+                    _ => None,
+                };
+                publish(Reply::done(View::AdmissionPaused { pair_generation }));
+                continue;
+            }
             match req {
+                Request::DrainForUpdate { release, result } => {
+                    if drain.is_some() {
+                        let _ = result.send(DrainOutcome::AlreadyDraining);
+                    } else {
+                        drain = Some(Drain {
+                            release,
+                            result: Some(result),
+                        });
+                    }
+                }
                 Request::Pick(paths) => {
                     if !batch.append(paths) {
                         publish(Reply::note("文件队列最多保留 512 项，请重新启动后继续。"));
@@ -455,7 +587,7 @@ impl Service {
                         choice.team_a, choice.team_b, choice.map
                     )));
                     publish(batch.snapshot(true));
-                    self.submit_row(&mut batch, draft, &map_id, &cancel);
+                    self.submit_row(&mut batch, draft, &map_id, &cancel, &mut handoff);
                     self.advance(&mut batch, &cancel, &mut publish);
                 }
                 Request::CancelBatch => {
@@ -475,6 +607,9 @@ impl Service {
                         .and_then(|i| batch.entries[i].view.job_id.clone())
                     {
                         let reply = self.inspect(&id);
+                        if handoff.contains_key(&id) {
+                            record_handoff(&mut handoff, &id, &reply, false);
+                        }
                         batch.record_job(&id, &reply);
                         publish(batch.snapshot(true));
                         publish(reply);
@@ -484,8 +619,14 @@ impl Service {
                 }
                 Request::Execute { id, action } => {
                     let reply = match self.store() {
-                        Ok(store) => self.execute(&store, &id, action, &cancel),
-                        Err(error) => error.reply(),
+                        Ok(store) => self.execute(&store, &id, action, &cancel, &mut handoff),
+                        Err(error) => {
+                            if matches!(error.0, PreviewError::State(err) if storage_uncertain(err))
+                            {
+                                handoff.insert(id.clone(), HandoffState::PersistenceUncertain);
+                            }
+                            error.reply()
+                        }
                     };
                     batch.record_job(&id, &reply);
                     if cancel.load(Ordering::Relaxed) {
@@ -494,7 +635,13 @@ impl Service {
                     publish(batch.snapshot(true));
                     publish(reply);
                 }
-                Request::Inspect(id) => publish(self.inspect(&id)),
+                Request::Inspect(id) => {
+                    let reply = self.inspect(&id);
+                    if handoff.contains_key(&id) {
+                        record_handoff(&mut handoff, &id, &reply, false);
+                    }
+                    publish(reply);
+                }
                 Request::Jobs => publish(
                     match self.store().and_then(|store| {
                         store
@@ -734,7 +881,14 @@ impl Service {
         }
     }
 
-    fn submit_row(&self, batch: &mut Batch, draft: Preview, map_id: &str, cancel: &AtomicBool) {
+    fn submit_row(
+        &self,
+        batch: &mut Batch,
+        draft: Preview,
+        map_id: &str,
+        cancel: &AtomicBool,
+        handoff: &mut HashMap<String, HandoffState>,
+    ) {
         let store = match self.store() {
             Ok(store) => store,
             Err(error) => {
@@ -757,7 +911,7 @@ impl Service {
                 // A failure hereafter can only be inspected/resumed by that ID.
                 let index = batch.active.take().expect("active submission row");
                 batch.entries[index].view.job_id = Some(id.clone());
-                let result = self.execute(&store, &id, action, cancel);
+                let result = self.execute(&store, &id, action, cancel, handoff);
                 batch.record_job(&id, &result);
             }
             Ok(LivePreparation::Existing { synced, .. }) => batch.finish(
@@ -816,16 +970,38 @@ impl Service {
         }
     }
 
-    fn execute(&self, store: &JobStore, id: &str, action: Action, cancel: &AtomicBool) -> Reply {
+    fn execute(
+        &self,
+        store: &JobStore,
+        id: &str,
+        action: Action,
+        cancel: &AtomicBool,
+        handoff: &mut HashMap<String, HandoffState>,
+    ) -> Reply {
         match store.execute_isolated_cancellable(id, self.site.clone(), action, cancel) {
-            Ok((_, state)) => job_view(&state),
+            Ok((_, state)) => {
+                let reply = job_view(&state);
+                record_handoff(handoff, id, &reply, true);
+                reply
+            }
             Err(err) => {
-                // Preserve receipt/status after a failed post-submit read; do not retry here.
-                if let Ok(state) = store.status_for_site(id, &self.site) {
-                    failed_job_view(&state, err)
-                } else {
-                    Error::from(err).reply()
+                // Keep local write failures sticky until a successful explicit execution
+                // of this same job. A readback of older state alone isn't a new receipt.
+                if storage_uncertain(err) {
+                    handoff.insert(id.to_owned(), HandoffState::PersistenceUncertain);
                 }
+                // Preserve receipt/status after a failed post-submit read; do not retry here.
+                let reply = match store.status_for_site(id, &self.site) {
+                    Ok(state) => failed_job_view(&state, err),
+                    Err(readback) => {
+                        if storage_uncertain(readback) {
+                            handoff.insert(id.to_owned(), HandoffState::PersistenceUncertain);
+                        }
+                        Error::from(err).reply()
+                    }
+                };
+                record_handoff(handoff, id, &reply, false);
+                reply
             }
         }
     }
@@ -1175,6 +1351,178 @@ mod tests {
                 .all(|r| r.view.phase == "cancelled" && r.view.retryable)
         );
         assert!(batch.active.is_none() && batch.preview.is_none());
+    }
+
+    #[test]
+    fn update_drain_waits_for_accepted_worker_batch_and_releases_admission() {
+        use std::sync::mpsc::{channel, sync_channel};
+        let temp = tempfile::tempdir().unwrap();
+        let service = Service {
+            site: Site::parse("http://127.0.0.1:9").unwrap(),
+            root: temp.path().join("missing"),
+            exporter: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (send, receive) = sync_channel(1);
+        let (views, observed) = channel();
+        let (unblock, gate) = channel();
+        let stop = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut first = true;
+            service.run(receive, stop, |reply| {
+                let in_flight = first
+                    && matches!(
+                        &reply.view,
+                        View::Batch {
+                            active: Some(_),
+                            busy: true,
+                            ..
+                        }
+                    );
+                views.send(reply.view).unwrap();
+                if in_flight {
+                    first = false;
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            });
+        });
+
+        send.send(Request::Pick(vec![
+            temp.path().join("one.zip"),
+            temp.path().join("two.zip"),
+        ]))
+        .unwrap();
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            View::Batch {
+                active: Some(_),
+                busy: true,
+                ..
+            }
+        ));
+
+        let (lease, release) = channel();
+        let (ready, result) = channel();
+        send.send(Request::DrainForUpdate {
+            release,
+            result: ready,
+        })
+        .unwrap();
+        assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+        unblock.send(()).unwrap();
+
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            DrainOutcome::Quiescent {
+                review_required: false
+            }
+        );
+        assert!(!cancel.load(Ordering::Relaxed));
+        let remaining: Vec<_> = observed.try_iter().collect();
+        assert!(remaining.iter().any(|view| matches!(view,
+            View::Batch { rows, busy: false, .. }
+                if rows.len() == 2 && rows.iter().all(|r| r.phase == "failed"))));
+
+        // The safety lease stays closed after readiness, so no late pick
+        // can slip into the handoff window.
+        let third = temp.path().join("three.zip");
+        send.send(Request::Pick(vec![third.clone()])).unwrap();
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            View::AdmissionPaused {
+                pair_generation: None
+            }
+        ));
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        // Failed candidate/abandoned update releases only the admission gate.
+        drop(lease);
+        send.send(Request::Pick(vec![third])).unwrap();
+        loop {
+            if matches!(observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                View::Batch { rows, busy: false, .. } if rows.len() == 3)
+            {
+                break;
+            }
+        }
+        assert!(!cancel.load(Ordering::Relaxed));
+        drop(send);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn drain_preserves_unconfirmed_state_and_defers_unsafe_handoff() {
+        use std::sync::mpsc::channel;
+        let mut state = JobState {
+            schema: STATE_SCHEMA.into(),
+            job_id: "a".repeat(64),
+            evidence: EvidenceProgress::AwaitingReceipt {
+                attempts: 1,
+                last_failure: None,
+            },
+            archive: ArchiveProgress::NotStarted,
+            interrupted: false,
+            unresolved_since_unix: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ),
+        };
+        let mut handoff = HashMap::new();
+        // An unresolved durable receipt is identical for handoff whether the
+        // explicit request completed normally or was interrupted. It is neither
+        // automatically confirmed nor made to resend on a new process.
+        for interrupted in [false, true] {
+            state.interrupted = interrupted;
+            let snapshot = serde_json::to_vec(&state).unwrap();
+            let reply = job_view(&state);
+            assert!(matches!(
+                reply.view,
+                View::Job {
+                    phase: "unconfirmed",
+                    next: "resume",
+                    ..
+                }
+            ));
+            record_handoff(&mut handoff, &state.job_id, &reply, true);
+            let (lease, release) = channel();
+            let (ready, result) = channel();
+            let mut drain = Some(Drain {
+                release,
+                result: Some(ready),
+            });
+            // Preview/pairing can still be busy after the UI has painted.
+            poll_drain(&mut drain, true, &handoff);
+            assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+            poll_drain(&mut drain, false, &handoff);
+            assert_eq!(
+                result.try_recv().unwrap(),
+                DrainOutcome::Quiescent {
+                    review_required: true
+                }
+            );
+            assert!(drain.is_some());
+            assert_eq!(serde_json::to_vec(&state).unwrap(), snapshot);
+            drop(lease);
+            poll_drain(&mut drain, false, &handoff);
+            assert!(drain.is_none());
+        }
+
+        handoff.insert(state.job_id.clone(), HandoffState::PersistenceUncertain);
+        record_handoff(&mut handoff, &state.job_id, &job_view(&state), false);
+        let (_lease, release) = channel();
+        let (ready, result) = channel();
+        let mut drain = Some(Drain {
+            release,
+            result: Some(ready),
+        });
+        poll_drain(&mut drain, false, &handoff);
+        assert_eq!(
+            result.try_recv().unwrap(),
+            DrainOutcome::PersistenceUncertain
+        );
+        assert!(drain.is_none());
     }
 
     #[test]
