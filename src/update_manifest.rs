@@ -1,6 +1,9 @@
 //! Read-only verification of the legacy Windows installer's signed metadata.
 //! The caller must supply both exact response bodies from the indicated source;
-//! this module does not fetch, follow redirects, stage files, or launch updates.
+//! this module does not follow redirects, stage files, or launch updates.
+
+#[cfg(any(test, feature = "legacy-fixture"))]
+pub mod fetch;
 
 use std::io::{self, Read};
 
