@@ -252,6 +252,8 @@ fn safe_installer_name(name: &str) -> bool {
 fn installer_url(raw: &str, version: &Version, name: &str) -> bool {
     // The raw path must be in a stock release form, not a parser-normalized
     // traversal, percent-encoded path, arbitrary proxy destination, or credential URL.
+    // The old parser allowed other version-marked paths on allowed hosts. These
+    // are the publisher forms, not a policy for validating download redirects.
     let tag_path = format!("uploader-v{version}/{name}");
     let old_tag_path = format!("v{version}/{name}");
     if raw
@@ -366,6 +368,18 @@ mod tests {
     #[test]
     fn authenticated_malformed_metadata_and_bad_installer_bytes_are_rejected() {
         let test_key = SigningKey::from_bytes(&[33; 32]);
+        assert_eq!(
+            verify_manifest(
+                LATEST,
+                LATEST_SIG,
+                STOCK_MANIFEST,
+                STOCK_SIGNATURE,
+                "1.0.0",
+                "windows-x64",
+                &test_key.verifying_key(),
+            ),
+            Err(ManifestError::Authenticity)
+        );
         let verify = |value: serde_json::Value| {
             let bytes = serde_json::to_vec(&value).unwrap();
             let signature = STANDARD.encode(test_key.sign(&bytes).to_bytes());

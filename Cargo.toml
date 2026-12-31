@@ -51,7 +51,6 @@ apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 ureq = { version = "3.3", default-features = false, features = ["native-tls-no-default"] }
-base64 = { version = "0.23.1", optional = true }
 rfd = { version = "0.18.0", default-features = false, optional = true }
 tao = { version = "0.38.0", default-features = false, features = ["rwh_06"], optional = true }
 wry = { version = "0.58.2", default-features = false, optional = true }
