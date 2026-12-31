@@ -22,7 +22,7 @@ path = "src/desktop/main.rs"
 required-features = ["desktop"]
 
 [dependencies]
-cs2-demo-analysis = { git = "https://github.com/Starfie1d1272/cs2-demo-analysis", rev = "245fd7d19102507cedf88183ea1994e9fca2e426", features = ["reader"] }
+cs2-demo-analysis = { git = "https://github.com/Starfie1d1272/cs2-demo-analysis", rev = "4241e14cced862ef68a0d66927435333dfb9c08a", features = ["reader"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.11"
