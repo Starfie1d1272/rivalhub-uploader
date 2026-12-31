@@ -87,6 +87,38 @@ function Assert-Preserved {
     }
 }
 
+function Wait-ForFixtureReady($Process) {
+    # Match the status returned via the real Rust IPC bridge, not the initial HTML.
+    # Windows PowerShell supplies the native UI Automation assemblies on this worker.
+    $probe = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+$proc = Get-Process -Id __UPLOADER_PID__
+$condition = [Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.AutomationElement]::NameProperty,
+    '请为此隔离测试重新配对设备。旧版授权保留不变。'
+)
+for ($attempt = 0; $attempt -lt 80; $attempt++) {
+    $proc.Refresh()
+    if ($proc.HasExited) { exit 3 }
+    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+        $window = [Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+        if ($window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)) { exit 0 }
+    }
+    Start-Sleep -Milliseconds 250
+}
+exit 4
+'@
+    $probe = $probe.Replace('__UPLOADER_PID__', [string]$Process.Id)
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+    $uia = Start-Process powershell.exe -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded -WindowStyle Hidden -PassThru
+    if (!$uia.WaitForExit(30000)) {
+        Stop-Process -Id $uia.Id -Force
+        throw 'Native UI Automation probe timed out.'
+    }
+    if ($uia.ExitCode -ne 0) { throw "Isolated pairing did not render through the native IPC bridge (probe exit $($uia.ExitCode))." }
+}
+
 Run-Setup $StockInstaller stock-install
 Assert-Registration '1.0.1'
 $stockExeDigest = (Get-FileHash -LiteralPath $desktop).Hash
@@ -107,6 +139,7 @@ if ($fixtureExeDigest -eq $stockExeDigest) { throw 'The old entry did not receiv
 & $cli exporter $exporter --json
 if ((& $exporter --version) -ne 'cs2df 6.2.0') { throw 'Installed exporter version mismatch.' }
 
+$guiFailure = $null
 $proc = Start-Process -FilePath $desktop -WorkingDirectory $target -PassThru
 try {
     for ($attempt = 0; $attempt -lt 80; $attempt++) {
@@ -120,11 +153,23 @@ try {
     if ($proc.MainWindowHandle -eq [IntPtr]::Zero -or !(Test-Path -LiteralPath $state -PathType Container)) {
         throw 'Installed no-argument desktop did not show a window with an isolated job root.'
     }
-    if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {
-        throw 'Installed desktop did not close cleanly.'
-    }
+    Wait-ForFixtureReady $proc
+    Write-Host 'Installed no-argument desktop rendered isolated pairing through the native bridge.'
+    $proc.Refresh()
+    if (!$proc.CloseMainWindow()) { throw 'The ready desktop did not accept a normal close.' }
+    if (!$proc.WaitForExit(10000)) { throw 'The ready desktop did not exit within 10 seconds after normal close.' }
+    if ($proc.ExitCode -ne 0) { throw "The ready desktop exited with code $($proc.ExitCode)." }
+    Write-Host 'Installed desktop closed normally.'
+} catch {
+    # Check the independent installer stages after disposing of our process,
+    # but retain a red qualification if the GUI failed.
+    $guiFailure = $_
+    Write-Warning $_.Exception.Message
 } finally {
-    if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    if (!$proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force
+        if (!$proc.WaitForExit(10000)) { throw 'Fixture desktop still running; refusing further installation.' }
+    }
 }
 Assert-Preserved
 
@@ -149,4 +194,5 @@ Run-Setup $StockInstaller stock-reinstall
 Assert-Registration '1.0.1'
 if ((Get-FileHash -LiteralPath $desktop).Hash -ne $stockExeDigest) { throw 'Reinstalled stock executable bytes differ.' }
 Assert-Preserved
-Write-Host 'Default-path install, rejected setup, native CLI and no-argument desktop, repair, downgrade refusal and explicit stock reinstall verified.'
+Write-Host 'Default-path install, rejected setup, native CLI, repair, downgrade refusal and explicit stock reinstall verified.'
+if ($guiFailure) { throw $guiFailure }
