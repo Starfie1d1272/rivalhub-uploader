@@ -41,7 +41,8 @@ trap cleanup EXIT
 touch "$data/.rivalhub-uploader-legacy-fixture"
 printf '{"baseUrl":"%s","pairingId":"synthetic-browser-intent"}' "$origin" > "$data/connection.json"
 printf 'keep user bytes' > "$data/synthetic-user-data.txt"
-shasum -a 256 "$data/connection.json" "$data/synthetic-user-data.txt" > "$root/original.sha256"
+printf '1' > "$data/uploader.instance.lock"
+shasum -a 256 "$data/connection.json" "$data/synthetic-user-data.txt" "$data/uploader.instance.lock" > "$root/original.sha256"
 # No -U: an unexpected existing item causes the fixture to fail rather than overwrite.
 security add-generic-password -s "$service" -a "$account" -w "$fixture_value" -T /usr/bin/security
 seeded=true
@@ -84,14 +85,68 @@ exporter="$app/Contents/Resources/tools/cs2df"
 [[ $("$exporter" --version) == 'cs2df 6.2.0' ]]
 assert_preserved
 
+# Exercise the identical Python flock used by stock, without launching stock.
+# The same helper checks contention in both directions and the released lock.
+cat > "$root/probe-instance-lock.py" <<'PY'
+import fcntl
+import os
+import subprocess
+import sys
+
+mode, executable, data = sys.argv[1:]
+with open(os.path.join(data, "uploader.instance.lock"), "a+b") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+    except BlockingIOError:
+        locked = False
+    if locked == (mode == "native"):
+        raise SystemExit("Unexpected original instance lock availability")
+    if mode in ("stock", "native"):
+        env = dict(os.environ, RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT=data)
+        result = subprocess.run([executable], env=env, timeout=10, check=False)
+        if result.returncode != 2:
+            raise SystemExit("Occupied instance lock did not reject fixture")
+        if mode == "stock" and os.path.exists(os.path.join(data, "rust-compat-v1")):
+            raise SystemExit("Blocked fixture initialized state")
+PY
+
 # Use LaunchServices on the installed .app, with no arguments, no Accessibility
 # or Screen Recording permission, and no changes to Gatekeeper.
-swift - "$app" "$data" <<'SWIFT'
+swift - "$app" "$data" "$(command -v python3)" "$root/probe-instance-lock.py" <<'SWIFT'
 import AppKit
 import CoreGraphics
 
 let bundle = URL(fileURLWithPath: CommandLine.arguments[1])
 let data = CommandLine.arguments[2]
+func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if condition() { return true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    }
+    return false
+}
+func probeInstanceLock(_ mode: String) -> Bool {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[3])
+    child.arguments = [
+        CommandLine.arguments[4], mode,
+        bundle.appendingPathComponent("Contents/MacOS/rivalhub-demo-uploader").path, data
+    ]
+    do { try child.run() } catch { return false }
+    guard wait(15, for: { !child.isRunning }) else {
+        child.terminate()
+        return false
+    }
+    return child.terminationStatus == 0
+}
+guard probeInstanceLock("stock") else {
+    fputs("Stock-style flock did not reject fixture launch before state initialization.\n", stderr)
+    exit(1)
+}
+print("Stock-style flock rejected native fixture launch before state initialization.")
+
 let config = NSWorkspace.OpenConfiguration()
 config.createsNewApplicationInstance = true
 config.environment = ["RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT": data]
@@ -103,14 +158,6 @@ NSWorkspace.shared.openApplication(at: bundle, configuration: config) { app, err
         if let error { fputs("Fixture launch failed: \(error)\n", stderr) }
         started = true
     }
-}
-func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
-        if condition() { return true }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    }
-    return false
 }
 guard wait(20, for: { started }), let application,
       application.bundleURL?.resolvingSymlinksInPath().path == bundle.resolvingSymlinksInPath().path else {
@@ -126,12 +173,14 @@ let visible = wait(20) {
         ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0
     } == true
 }
+let secondRejected = visible && probeInstanceLock("native")
 let quit = application.terminate() && wait(10, for: { application.isTerminated })
-guard visible, quit else {
-    fputs("Installed fixture did not show its native window and quit normally.\n", stderr)
+let released = quit && probeInstanceLock("free")
+guard visible, secondRejected, quit, released else {
+    fputs("Fixture lifecycle failed: visible=\(visible), secondRejected=\(secondRejected), quit=\(quit), released=\(released).\n", stderr)
     exit(1)
 }
-print("LaunchServices started the no-argument fixture; native window and separate job root verified.")
+print("LaunchServices started the no-argument fixture; native window, original flock and release verified.")
 SWIFT
 [[ -d "$state" ]]
 assert_preserved

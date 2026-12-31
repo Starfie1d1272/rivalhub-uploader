@@ -152,7 +152,7 @@ The exact legacy source is [uploader-v1.0.1, 1b8bcdd](https://github.com/Starfie
 | Local configuration | Legacy connection.json, log and uploader.instance.lock under LOCALAPPDATA\RivalHub Demo Uploader / ~/Library/Application Support/RivalHub Demo Uploader. Legacy reads connection metadata from disk; the candidate requires explicit site and job-root and does not migrate it. Preserve old user data on upgrade, rollback and uninstall. |
 | Credentials | Active service com.starfie1d.rivalhub-demo-uploader, account SHA-256 of the origin; Windows generic Credential Manager target SERVICE:ACCOUNT, username ACCOUNT, UTF-16LE, CRED_PERSIST_LOCAL_MACHINE; Mac Keychain service/account pair. The normal unfeatured CLI retains that location and wire value and adds .pending and .active; this packaged test build instead uses the separate .candidate services listed above and never touches legacy credentials. In the normal lane, new mutations require a matching active identity, so the legacy bearer alone is insufficient. The canonical origin, legacy token migration and signed Keychain ACL still need isolated acceptance. |
 | Jobs/receipts | The old UI retains an in-flight unconfirmed receipt for confirmation/retry; the candidate uses its own durable job store. No automatic import from legacy UI state. Before migration drain or independently reconcile each in-flight submission, preserve server import/receipt/archive references and existing local job bytes, and never re-POST Evidence solely because of a version change. |
-| Busy/update | Old updater gates applying on busy tokens/window readiness and uses a per-user single-instance lock and installer relaunch args. Existing protection has not been implemented or proven across these two clients; do not point the old updater at this candidate. No auto-update, old release bridge, manifest signing or production origin is configured by these scripts. |
+| Busy/update | Old updater gates applying on busy tokens/window readiness and uses a per-user single-instance lock and installer relaunch args. The isolated no-argument Rust fixture acquires the original instance lock until native worker exit; hosted probes exercise the stock byte range/flock and second-instance rejection. Full installer handoff/relaunch remains unqualified; do not point the old updater at this candidate. No auto-update, old release bridge, manifest signing or production origin is configured by these scripts. |
 
 For a separately authorized acceptance window, use an **existing** disposable
 VM/profile with a checkpoint, matching native architecture, WebView2 (Windows)
@@ -197,7 +197,8 @@ only the marked CI profile with the stock AppId in its explicitly designated,
 registered default or fixed Unicode custom directory under RUNNER_TEMP. The build emits no portable fixture ZIP or GitHub release asset.
 
 The harness silently installs 1.0.1 without starting its desktop or updater.
-It checks the same AppId, path and shortcut targets, the installed CLI and
+It checks the same AppId, path and shortcut targets, stock-compatible instance
+lock exclusion and release, the installed CLI and
 no-argument Rust WebView, repair, unchanged synthetic user-data bytes,
 in-place downgrade refusal and manual uninstall/reinstall of stock bits.
 The two path cases reuse one build; the harness uninstalls only its own stock

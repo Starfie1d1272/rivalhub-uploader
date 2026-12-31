@@ -39,10 +39,12 @@ $env:RIVALHUB_UPLOADER_LEGACY_FIXTURE_INSTALL_DIR = $target
 $marker = Join-Path $data '.rivalhub-uploader-legacy-fixture'
 $connection = Join-Path $data 'connection.json'
 $userData = Join-Path $data 'synthetic-user-data.txt'
+$instanceLock = Join-Path $data 'uploader.instance.lock'
 New-Item -ItemType File -Path $marker | Out-Null
 Set-Content -LiteralPath $connection -NoNewline '{"baseUrl":"http://127.0.0.1:43123","pairingId":"synthetic-browser-intent"}'
 Set-Content -LiteralPath $userData -NoNewline 'keep user bytes'
-$before = @(Get-FileHash -LiteralPath $connection, $userData)
+Set-Content -LiteralPath $instanceLock -NoNewline -Encoding ascii '1'
+$before = @(Get-FileHash -LiteralPath $connection, $userData, $instanceLock)
 $desktop = Join-Path $target 'rivalhub-demo-uploader.exe'
 $cli = Join-Path $target 'rivalhub-uploader.exe'
 $exporter = Join-Path $target 'tools\cs2df.exe'
@@ -184,6 +186,33 @@ if ($fixtureExeDigest -eq $stockExeDigest) { throw 'The old entry did not receiv
 & $cli exporter $exporter --json
 if ((& $exporter --version) -ne 'cs2df 6.2.0') { throw 'Installed exporter version mismatch.' }
 
+# Exercise the stock exclusive byte-0/length-1 lock, without starting the stock desktop.
+function Open-InstanceLock {
+    [IO.File]::Open($instanceLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+}
+function Assert-FixtureLaunchRefused {
+    $second = Start-Process -FilePath $desktop -WorkingDirectory $target -WindowStyle Hidden -PassThru
+    try {
+        if (!$second.WaitForExit(10000) -or $second.ExitCode -ne 2) {
+            throw 'An occupied stock instance lock did not reject the Rust fixture.'
+        }
+    } finally {
+        if (!$second.HasExited) {
+            [void]$second.CloseMainWindow()
+            if (!$second.WaitForExit(3000)) { Stop-Process -Id $second.Id -Force }
+        }
+    }
+}
+$oldLock = Open-InstanceLock
+try {
+    $oldLock.Lock(0, 1)
+    Assert-FixtureLaunchRefused
+    if (Test-Path -LiteralPath $state) { throw 'A blocked fixture initialized its state directory.' }
+} finally {
+    $oldLock.Dispose()
+}
+Write-Host 'Stock-style byte lock rejected the native fixture before state initialization.'
+
 $guiFailure = $null
 $proc = Start-Process -FilePath $desktop -WorkingDirectory $target -PassThru
 try {
@@ -200,11 +229,23 @@ try {
     }
     Wait-ForFixtureReady $proc
     Write-Host 'Installed no-argument desktop rendered isolated pairing through the native bridge.'
+    $probe = Open-InstanceLock
+    try {
+        $blocked = $false
+        try { $probe.Lock(0, 1) } catch [IO.IOException] { $blocked = $true }
+        if (!$blocked) {
+            $probe.Unlock(0, 1)
+            throw 'Running Rust fixture did not hold the stock byte lock.'
+        }
+    } finally { $probe.Dispose() }
+    Assert-FixtureLaunchRefused
     $proc.Refresh()
     if (!$proc.CloseMainWindow()) { throw 'The ready desktop did not accept a normal close.' }
     if (!$proc.WaitForExit(10000)) { throw 'The ready desktop did not exit within 10 seconds after normal close.' }
     if ($proc.ExitCode -ne 0) { throw "The ready desktop exited with code $($proc.ExitCode)." }
-    Write-Host 'Installed desktop closed normally.'
+    $probe = Open-InstanceLock
+    try { $probe.Lock(0, 1); $probe.Unlock(0, 1) } finally { $probe.Dispose() }
+    Write-Host 'Installed desktop closed normally and released the original instance lock.'
 } catch {
     # Check the independent installer stages after disposing of our process,
     # but retain a red qualification if the GUI failed.

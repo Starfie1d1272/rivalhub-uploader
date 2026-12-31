@@ -2,8 +2,8 @@
 use crate::{auth::Site, job::is_link};
 use serde::Deserialize;
 use std::{
-    fs::{self, DirBuilder},
-    io::ErrorKind,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -44,6 +44,7 @@ pub struct Launch {
     pub site: Site,
     pub root: PathBuf,
     pub exporter: PathBuf,
+    instance_lock: PathBuf,
 }
 
 impl Launch {
@@ -77,7 +78,44 @@ impl Launch {
             site,
             root,
             exporter,
+            instance_lock: fixture.join("uploader.instance.lock"),
         })
+    }
+
+    /// Acquire the original 1.0.1 lock only in a marked fixture.
+    /// Keep the file handle for the entire native desktop/worker lifetime.
+    pub fn acquire_instance_lock(&self) -> Option<File> {
+        match fs::symlink_metadata(&self.instance_lock) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.instance_lock)
+            .ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::LockFile;
+            // Stock msvcrt.LK_NBLCK locks exactly byte 0, length 1.
+            // LockFile is exclusive and nonblocking with this synchronous handle.
+            if unsafe { LockFile(file.as_raw_handle(), 0, 0, 1, 0) } == 0 {
+                return None;
+            }
+        }
+        #[cfg(unix)]
+        file.try_lock().ok()?; // flock(LOCK_EX | LOCK_NB), as used by stock macOS.
+        // Old 1.0.1 writes a byte only when the lock file is empty.
+        // Never truncate or rewrite its existing contents.
+        if file.metadata().ok()?.len() == 0 {
+            file.write_all(b"1").ok()?;
+            file.flush().ok()?;
+        }
+        Some(file)
     }
 
     pub fn prepare_state(&self) -> Option<()> {
@@ -138,6 +176,11 @@ mod tests {
             "payload/MacOS/tools/cs2df.exe"
         };
         assert_eq!(launch.exporter, root.join(exporter));
+        let lock = launch.acquire_instance_lock().unwrap();
+        assert!(launch.acquire_instance_lock().is_none());
+        drop(lock);
+        drop(launch.acquire_instance_lock().unwrap());
+        assert_eq!(fs::read(root.join("uploader.instance.lock")).unwrap(), b"1");
         launch.prepare_state().unwrap();
         crate::job::JobStore::open(&launch.root).unwrap();
         assert_eq!(fs::read(&config).unwrap(), bytes.as_slice());
