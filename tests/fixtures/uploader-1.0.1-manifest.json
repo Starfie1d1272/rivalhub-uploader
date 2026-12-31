@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "cs2-demo-analysis-kit/uploader-distribution-1",
+  "version": "1.0.1",
+  "publishedAt": "2026-12-27T18:09:11.393Z",
+  "assets": {
+    "windows": {
+      "name": "rivalhub-demo-uploader-windows-1.0.1.zip",
+      "size": 21975934,
+      "sha256": "623d84eefaa156c854a1118847301339d380d16b3355d343e7599244a4ef6b89",
+      "urls": [
+        "https://dakupdate.starfie1d.top/releases/uploader-v1.0.1/rivalhub-demo-uploader-windows-1.0.1.zip",
+        "https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-windows-1.0.1.zip",
+        "https://ghfast.top/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-windows-1.0.1.zip",
+        "https://gh-proxy.com/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-windows-1.0.1.zip",
+        "https://ghproxy.net/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-windows-1.0.1.zip"
+      ]
+    },
+    "windowsInstaller": {
+      "name": "RivalHub-Demo-Uploader-Setup-1.0.1.exe",
+      "size": 19606935,
+      "sha256": "a9f0a129e6a64c194f63150f214aa9b7f83cf51b96f7f40d1eaf447c06b2c243",
+      "urls": [
+        "https://dakupdate.starfie1d.top/releases/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe",
+        "https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe",
+        "https://ghfast.top/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe",
+        "https://gh-proxy.com/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe",
+        "https://ghproxy.net/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/RivalHub-Demo-Uploader-Setup-1.0.1.exe"
+      ]
+    },
+    "macos": {
+      "name": "rivalhub-demo-uploader-1.0.1.dmg",
+      "size": 27993440,
+      "sha256": "45b88ac1082672ba430b69dd959981d2802024eb12ffa2f5feb6de7815d07125",
+      "urls": [
+        "https://dakupdate.starfie1d.top/releases/uploader-v1.0.1/rivalhub-demo-uploader-1.0.1.dmg",
+        "https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-1.0.1.dmg",
+        "https://ghfast.top/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-1.0.1.dmg",
+        "https://gh-proxy.com/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-1.0.1.dmg",
+        "https://ghproxy.net/https://github.com/Starfie1d1272/cs2-demo-analysis-kit/releases/download/uploader-v1.0.1/rivalhub-demo-uploader-1.0.1.dmg"
+      ]
+    }
+  }
+}

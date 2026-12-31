@@ -17,3 +17,5 @@ pub mod job;
 #[cfg(feature = "legacy-fixture")]
 #[doc(hidden)]
 pub mod legacy_fixture;
+
+pub mod update_manifest;
