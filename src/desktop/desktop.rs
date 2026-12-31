@@ -286,6 +286,17 @@ pub(crate) fn run() -> Result<(), ()> {
                         )));
                     }
                     View::PreviewExpired => preview.clear(),
+                    View::AdmissionPaused { pair_generation } => {
+                        if pair_generation.is_some_and(|generation| {
+                            pairing.as_ref().is_some_and(|(id, _)| *id == generation)
+                        }) {
+                            if let Some((_, permit)) = pairing.take() {
+                                permit.cancel();
+                            }
+                            approval = None;
+                            opening_browser = false;
+                        }
+                    }
                     View::Note { .. } => {
                         preview.clear();
                         recovery.clear();

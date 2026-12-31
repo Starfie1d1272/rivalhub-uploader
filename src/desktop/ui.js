@@ -223,6 +223,8 @@ window.addEventListener("DOMContentLoaded", () => {
     } else if (data.kind === "previewExpired") {
       selectionClosed();
       status("预览已过期，请重新选择文件。");
+    } else if (data.kind === "admissionPaused") {
+      status("正在为更新保留已有作业，请稍后再开始新任务。");
     } else if (data.kind === "note") {
       selectionClosed();
       status(data.text);
