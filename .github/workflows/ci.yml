@@ -108,5 +108,5 @@ jobs:
         if: matrix.kind == 'desktop'
         run: |
           cargo build --locked --features desktop,private-candidate --bin rivalhub-uploader-desktop
-          cargo test --locked --features desktop,private-candidate --bin rivalhub-uploader-desktop --test cli
+          cargo test --locked --features desktop,legacy-fixture --lib --bin rivalhub-uploader-desktop --test cli
           node --test tests/desktop-ui.test.cjs

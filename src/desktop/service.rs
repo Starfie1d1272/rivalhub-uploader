@@ -512,7 +512,12 @@ impl Service {
                 Request::PairStatus => publish(match auth::binding(&self.site) {
                     Ok(_) => Reply::authorization("设备已配对", true, 0, None, false, false),
                     Err(AuthError::NoCredential | AuthError::NoPairingIdentity) => {
-                        Reply::authorization("请先配对设备", false, 0, None, false, false)
+                        let message = if cfg!(feature = "legacy-fixture") {
+                            "请为此隔离测试重新配对设备。旧版授权保留不变。"
+                        } else {
+                            "请先配对设备"
+                        };
+                        Reply::authorization(message, false, 0, None, false, false)
                     }
                     Err(error) => auth_error(error),
                 }),

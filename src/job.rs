@@ -546,7 +546,7 @@ pub fn prepare_file_cancellable(
     store.freeze(map, binding, &catalog, selection)
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

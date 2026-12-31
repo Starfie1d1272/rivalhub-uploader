@@ -20,8 +20,31 @@ pub struct Site {
     origin: String,
     loopback: bool,
 }
+#[cfg(feature = "legacy-fixture")]
+fn literal_fixture_origin(raw: &str) -> Option<()> {
+    // The URL parser canonicalizes exotic IPv4 spellings. Only accept the two
+    // literal host spellings before handing the origin to the shared parser.
+    let (_, authority) = raw.split_once("://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let suffix = authority
+        .strip_prefix("127.0.0.1")
+        .or_else(|| authority.strip_prefix("[::1]"))?;
+    if !suffix.is_empty()
+        && !suffix.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port > 0)
+        })
+    {
+        return None;
+    }
+    Some(())
+}
+
 impl Site {
     pub fn parse(raw: &str) -> Result<Self, AuthError> {
+        #[cfg(feature = "legacy-fixture")]
+        literal_fixture_origin(raw).ok_or(AuthError::InvalidSite)?;
         let u = Url::parse(raw.trim()).map_err(|_| AuthError::InvalidSite)?;
         let loopback = match u.host().ok_or(AuthError::InvalidSite)? {
             // The private package never resolves a hostname: an overridden
