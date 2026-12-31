@@ -13,6 +13,11 @@ fn main() -> std::process::ExitCode {
     if desktop::run().is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
+        #[cfg(feature = "legacy-fixture")]
+        eprintln!(
+            "Start with no arguments and RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT set to a marked disposable legacy data directory."
+        );
+        #[cfg(not(feature = "legacy-fixture"))]
         eprintln!(
             "Start with --site <isolated loopback origin> --job-root <private directory> [--exporter <official CS2DF>]."
         );

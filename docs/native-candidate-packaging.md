@@ -122,6 +122,25 @@ These are local observations, not CI timings. The existing 180 s PR check and
 600 s release workflow budgets are unchanged. Archive inspection and CLI
 checks do not qualify installation, GUI, G end-to-end, Defender or an upgrade.
 
+## Read-only compatibility entry fixture
+
+For source and hosted compatibility testing only, build the CLI and desktop
+with `--features desktop,legacy-fixture`. It implies the literal-loopback
+restriction and uses the separate `.legacy-fixture` credential namespace.
+The regular private package remains unchanged.
+
+On a disposable native profile, point
+`RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT` at an absolute fixture data directory
+(under that profile's LOCALAPPDATA on Windows) and put an empty
+`.rivalhub-uploader-legacy-fixture` marker in it. Launch the desktop with no
+arguments. Use a synthetic legacy `connection.json` there to choose the
+loopback address; with no connection file the pairing view uses
+`http://127.0.0.1:43123`. An invalid or non-loopback file stops the launch
+without substituting the default. The desktop does not discover the real
+legacy profile, import credentials or promote the browser intent ID. It
+keeps jobs and WebView state inside `rust-compat-v1` and verifies the bundled
+exporter before using it. Pair afresh against the test service only.
+
 ## Legacy upgrade contract and separate acceptance
 
 The exact legacy source is [uploader-v1.0.1, 1b8bcdd](https://github.com/Starfie1d1272/cs2-demo-analysis-kit/tree/1b8bcdd9791608b3be7cdfb53c807c058a5a8921).

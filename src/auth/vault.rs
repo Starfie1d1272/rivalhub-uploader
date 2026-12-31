@@ -38,7 +38,13 @@ pub(super) fn fingerprint(value: impl AsRef<[u8]>) -> String {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn credential_names(site: &Site, item: Item) -> (&'static str, String) {
-    let service = if cfg!(feature = "private-candidate") {
+    let service = if cfg!(feature = "legacy-fixture") {
+        match item {
+            Item::Active => "com.starfie1d.rivalhub-demo-uploader.legacy-fixture",
+            Item::Pending => "com.starfie1d.rivalhub-demo-uploader.legacy-fixture.pending",
+            Item::Identity => "com.starfie1d.rivalhub-demo-uploader.legacy-fixture.active",
+        }
+    } else if cfg!(feature = "private-candidate") {
         match item {
             Item::Active => "com.starfie1d.rivalhub-demo-uploader.candidate",
             Item::Pending => "com.starfie1d.rivalhub-demo-uploader.candidate.pending",
@@ -202,7 +208,9 @@ pub(super) fn windows_persist(site: &Site, item: Item) -> Option<u32> {
 /// Serialize mutations between the CLI and desktop of the same build lane.
 /// The lock file contains no content, token, website name or account.
 pub(super) fn mutation_lock() -> Result<std::fs::File, AuthError> {
-    let filename = if cfg!(feature = "private-candidate") {
+    let filename = if cfg!(feature = "legacy-fixture") {
+        "rivalhub-uploader-legacy-fixture-pairing.lock"
+    } else if cfg!(feature = "private-candidate") {
         "rivalhub-uploader-private-candidate-pairing.lock"
     } else {
         "rivalhub-uploader-native-pairing.lock"

@@ -13,3 +13,7 @@ pub use cs2_demo_analysis::{
 pub mod exporter;
 
 pub mod job;
+
+#[cfg(feature = "legacy-fixture")]
+#[doc(hidden)]
+pub mod legacy_fixture;

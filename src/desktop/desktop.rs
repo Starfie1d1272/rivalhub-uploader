@@ -1,19 +1,19 @@
 use crate::service::{Reply, Request, Service, View};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(not(feature = "legacy-fixture"))]
+use rivalhub_uploader::auth::Site;
 use rivalhub_uploader::{
-    auth::{PairingPermit, Site},
+    auth::PairingPermit,
     job::{JobStore, state::Action},
 };
 use serde::Deserialize;
-use std::{
-    ffi::OsString,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, sync_channel},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{SyncSender, sync_channel},
 };
+#[cfg(not(feature = "legacy-fixture"))]
+use std::{ffi::OsString, path::PathBuf};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -51,6 +51,7 @@ enum UiEvent {
     },
 }
 
+#[cfg(not(feature = "legacy-fixture"))]
 fn config(mut args: impl Iterator<Item = OsString>) -> Result<Service, ()> {
     let mut site = None;
     let mut root = None;
@@ -79,13 +80,42 @@ fn config(mut args: impl Iterator<Item = OsString>) -> Result<Service, ()> {
     })
 }
 
+#[cfg(feature = "legacy-fixture")]
+fn fixture_config() -> Result<Service, ()> {
+    use rivalhub_uploader::legacy_fixture::Launch;
+    use std::path::PathBuf;
+
+    if std::env::args_os().nth(1).is_some() {
+        return Err(());
+    }
+    let fixture =
+        PathBuf::from(std::env::var_os("RIVALHUB_UPLOADER_LEGACY_FIXTURE_ROOT").ok_or(())?);
+    let executable = std::env::current_exe().map_err(|_| ())?;
+    let launch = Launch::resolve(&fixture, &executable).ok_or(())?;
+    launch.prepare_state().ok_or(())?;
+    JobStore::open(&launch.root).map_err(|_| ())?;
+    Ok(Service {
+        site: launch.site,
+        root: launch.root,
+        // The exporter module verifies the pinned bytes before executing.
+        exporter: Some(launch.exporter),
+    })
+}
+
 pub(crate) fn run() -> Result<(), ()> {
+    #[cfg(not(feature = "legacy-fixture"))]
     let service = config(std::env::args_os().skip(1))?;
+    #[cfg(feature = "legacy-fixture")]
+    let service = fixture_config()?;
     let origin = service.site.origin().to_owned();
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("RivalHub Demo Uploader")
+        .with_title(if cfg!(feature = "legacy-fixture") {
+            "RivalHub Demo Uploader · 隔离兼容性测试"
+        } else {
+            "RivalHub Demo Uploader"
+        })
         .with_inner_size(LogicalSize::new(1080, 800))
         .with_min_inner_size(LogicalSize::new(820, 640))
         .build(&event_loop)
