@@ -36,7 +36,7 @@ Source: "{#PayloadDir}\tools\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}\tools"; 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  RegisteredDir, InstalledVersion, Target, Fixture: String;
+  RegisteredDir, InstalledVersion, Target, Fixture, RunnerTemp, CustomTarget: String;
 begin
   Result := 'Only the disposable GitHub-hosted legacy fixture can install this package.';
   if (GetEnv('GITHUB_ACTIONS') <> 'true') or
@@ -51,6 +51,13 @@ begin
   Target := RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue));
   Result := 'Setup must use the original registered fixture directory.';
   if (CompareText(Target, RemoveBackslashUnlessRoot(ExpandFileName(RegisteredDir))) <> 0) or
-     (CompareText(Target, ExpandConstant('{localappdata}\Programs\RivalHub Demo Uploader')) <> 0) then Exit;
+     (CompareText(Target, GetEnv('RIVALHUB_UPLOADER_LEGACY_FIXTURE_INSTALL_DIR')) <> 0) then Exit;
+  RunnerTemp := GetEnv('RUNNER_TEMP');
+  if RunnerTemp = '' then Exit;
+  { Fixed Unicode custom path under the disposable runner's temp directory. }
+  CustomTarget := ExpandFileName(AddBackslash(RunnerTemp) +
+    'legacy installer qualification unicode\' + #31243#24207 + ' ' + #20013#25991 + ' ' + #31354#26684);
+  if (CompareText(Target, ExpandConstant('{localappdata}\Programs\RivalHub Demo Uploader')) <> 0) and
+     (CompareText(Target, CustomTarget) <> 0) then Exit;
   Result := '';
 end;

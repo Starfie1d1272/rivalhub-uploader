@@ -193,14 +193,16 @@ The **Windows legacy installer qualification** workflow has a 600-second
 limit, separate from the ordinary 180-second PR workflow. It uses a fresh
 GitHub-hosted Windows x64 profile, verifies the exact stock 1.0.1 installer
 SHA-256 and builds an unpublished, fixture-only 1.0.2 Setup. This setup accepts
-only the marked CI profile with the stock AppId in its registered default
-directory. The build emits no portable fixture ZIP or GitHub release asset.
+only the marked CI profile with the stock AppId in its explicitly designated,
+registered default or fixed Unicode custom directory under RUNNER_TEMP. The build emits no portable fixture ZIP or GitHub release asset.
 
 The harness silently installs 1.0.1 without starting its desktop or updater.
 It checks the same AppId, path and shortcut targets, the installed CLI and
 no-argument Rust WebView, repair, unchanged synthetic user-data bytes,
 in-place downgrade refusal and manual uninstall/reinstall of stock bits.
-It does not qualify a custom install path, stock startup, stock auto-update,
+The two path cases reuse one build; the harness uninstalls only its own stock
+fixture and preserves each synthetic profile. It does not qualify arbitrary
+custom paths, stock startup, stock auto-update,
 installation interruption or automatic rollback, credentials, live service,
 production signing, Defender or release channels. No production update
 endpoint, signing key, or credential is required or used.

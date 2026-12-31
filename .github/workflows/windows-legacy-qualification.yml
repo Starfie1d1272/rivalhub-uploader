@@ -71,4 +71,5 @@ jobs:
           if ($compilerSetup.ExitCode -ne 0) { throw "Inno compiler setup failed: $($compilerSetup.ExitCode)" }
           $out = "$env:RUNNER_TEMP\installer-qualification-build"
           ./scripts/package-candidate-windows.ps1 -ExporterArchive $cs2df -OutputDir $out -Iscc "$compilerDir\ISCC.exe" -LegacyFixture
-          ./scripts/test-windows-legacy-fixture.ps1 -StockInstaller $legacy -FixtureInstaller "$out\setup\RivalHub-Uploader-Legacy-Qualification-ONLY.exe"
+          ./scripts/test-windows-legacy-fixture.ps1 -StockInstaller $legacy -FixtureInstaller "$out\setup\RivalHub-Uploader-Legacy-Qualification-ONLY.exe" -Case default
+          ./scripts/test-windows-legacy-fixture.ps1 -StockInstaller $legacy -FixtureInstaller "$out\setup\RivalHub-Uploader-Legacy-Qualification-ONLY.exe" -Case unicode
